@@ -1,6 +1,7 @@
 #include "core/slice/SliceEngine.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <set>
 #include <sstream>
 
@@ -23,6 +24,33 @@ namespace OrcaSlicerCli { namespace slice {
 using OrcaSlicerCli::util::safe_build_config;
 #endif
 
+static std::string escape_json_string(const std::string& input)
+{
+    std::string out;
+    out.reserve(input.size() + 8);
+    for (unsigned char c : input) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    char buf[7];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+                    out += buf;
+                } else {
+                    out += static_cast<char>(c);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
 AddonCore::OperationResult slice_and_package(
     const std::function<bool(const std::string& output_path)>& perform_slicing,
     const std::string& output_file,
@@ -38,12 +66,12 @@ AddonCore::OperationResult slice_and_package(
         std::string json = "{\"used\":[";
         for (size_t i = 0; i < used_override_keys.size(); ++i) {
             if (i) json += ",";
-            json += "\"" + used_override_keys[i] + "\"";
+            json += "\"" + escape_json_string(used_override_keys[i]) + "\"";
         }
         json += "],\"ignored\":[";
         for (size_t i = 0; i < ignored_override_keys.size(); ++i) {
             if (i) json += ",";
-            json += "\"" + ignored_override_keys[i] + "\"";
+            json += "\"" + escape_json_string(ignored_override_keys[i]) + "\"";
         }
         json += "]}";
 

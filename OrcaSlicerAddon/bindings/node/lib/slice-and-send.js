@@ -11,6 +11,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const KlipperClient = require('./klipper-client');
 
 /**
@@ -39,6 +40,9 @@ class SliceAndSend {
    * @returns {KlipperClient} Printer client
    */
   addPrinter(name, config) {
+    if (!name || typeof name !== 'string') {
+      throw new Error('SliceAndSend: printer name is required');
+    }
     const client = new KlipperClient(config);
     this.printers.set(name, client);
     return client;
@@ -93,18 +97,29 @@ class SliceAndSend {
    * @returns {Promise<Object>} Slice result with outputPath
    */
   async slice(inputPath, options = {}) {
+    const opts = options || {};
     try {
-      // Validate input file exists
-      if (!fs.existsSync(inputPath)) {
+      if (!inputPath || typeof inputPath !== 'string') {
+        throw new Error('Input file path is required');
+      }
+
+      // Validate input file exists and is a regular file
+      let stat;
+      try {
+        stat = fs.statSync(inputPath);
+      } catch (_) {
         throw new Error(`Input file not found: ${inputPath}`);
+      }
+      if (!stat.isFile()) {
+        throw new Error(`Input path is not a file: ${inputPath}`);
       }
 
       // Generate output path if not provided
-      let outputPath = options.outputPath;
+      let outputPath = opts.outputPath;
       if (!outputPath) {
         const basename = path.basename(inputPath, path.extname(inputPath));
         const tempDir = os.tmpdir();
-        outputPath = path.join(tempDir, `${basename}_${Date.now()}.gcode`);
+        outputPath = path.join(tempDir, `${basename}_${Date.now()}_${crypto.randomUUID()}.gcode`);
       }
 
       // Ensure output directory exists
@@ -113,11 +128,12 @@ class SliceAndSend {
         fs.mkdirSync(outputDir, { recursive: true });
       }
 
-      // Prepare slice options
+      // Prepare slice options (keep input/output authoritative)
+      const sliceConfig = (opts.config && typeof opts.config === 'object') ? opts.config : {};
       const sliceOptions = {
+        ...sliceConfig,
         input: inputPath,
-        output: outputPath,
-        ...options.config
+        output: outputPath
       };
 
       // Call addon slice function
@@ -167,6 +183,8 @@ class SliceAndSend {
    * @returns {Promise<Object>} Result
    */
   async sliceAndSend(inputPath, printerName, options = {}) {
+    const opts = options || {};
+    let sliceResult = null;
     try {
       // Get printer
       const printer = this.printers.get(printerName);
@@ -182,9 +200,9 @@ class SliceAndSend {
 
       // Slice the model
       console.log(`Slicing ${inputPath}...`);
-      const sliceResult = await this.slice(inputPath, {
-        config: options.sliceConfig,
-        onProgress: options.onSliceProgress
+      sliceResult = await this.slice(inputPath, {
+        config: opts.sliceConfig,
+        onProgress: opts.onSliceProgress
       });
 
       if (!sliceResult.success) {
@@ -196,10 +214,10 @@ class SliceAndSend {
       // Upload to printer
       console.log(`Uploading to printer '${printerName}'...`);
       const uploadResult = await printer.uploadFile(sliceResult.outputPath, {
-        filename: options.filename,
-        select: options.select,
-        print: options.print,
-        onProgress: options.onUploadProgress
+        filename: opts.filename,
+        select: opts.select,
+        print: opts.print,
+        onProgress: opts.onUploadProgress
       });
 
       if (!uploadResult.success) {
@@ -208,20 +226,10 @@ class SliceAndSend {
 
       console.log(`Upload complete: ${uploadResult.filename}`);
 
-      // Clean up local file if requested
-      if (!options.keepLocal) {
-        try {
-          fs.unlinkSync(sliceResult.outputPath);
-          console.log(`Cleaned up local file: ${sliceResult.outputPath}`);
-        } catch (err) {
-          console.warn(`Failed to clean up local file: ${err.message}`);
-        }
-      }
-
       return {
         success: true,
         printer: printerName,
-        localPath: options.keepLocal ? sliceResult.outputPath : null,
+        localPath: opts.keepLocal ? sliceResult.outputPath : null,
         remotePath: uploadResult.filename,
         printStarted: uploadResult.print_started,
         stats: sliceResult.stats
@@ -231,6 +239,18 @@ class SliceAndSend {
         success: false,
         error: error.message
       };
+    } finally {
+      // Clean up local temp file if not requested to keep (even if upload failed)
+      if (!opts.keepLocal && sliceResult && sliceResult.outputPath) {
+        try {
+          if (fs.existsSync(sliceResult.outputPath)) {
+            fs.unlinkSync(sliceResult.outputPath);
+            console.log(`Cleaned up local file: ${sliceResult.outputPath}`);
+          }
+        } catch (err) {
+          console.warn(`Failed to clean up local file: ${err.message}`);
+        }
+      }
     }
   }
 
@@ -242,8 +262,9 @@ class SliceAndSend {
    * @returns {Promise<Object>} Result
    */
   async sliceAndPrint(inputPath, printerName, options = {}) {
+    const opts = options || {};
     return await this.sliceAndSend(inputPath, printerName, {
-      ...options,
+      ...opts,
       print: true
     });
   }
@@ -276,9 +297,19 @@ class SliceAndSend {
         throw new Error(`Printer '${printerName}' not found`);
       }
 
+      if (!gcodeFilePath || typeof gcodeFilePath !== 'string') {
+        throw new Error('GCode file path is required');
+      }
+
       // Validate file
-      if (!fs.existsSync(gcodeFilePath)) {
+      let stat;
+      try {
+        stat = fs.statSync(gcodeFilePath);
+      } catch (_) {
         throw new Error(`File not found: ${gcodeFilePath}`);
+      }
+      if (!stat.isFile()) {
+        throw new Error(`Path is not a file: ${gcodeFilePath}`);
       }
 
       if (!gcodeFilePath.toLowerCase().endsWith('.gcode')) {
@@ -286,7 +317,7 @@ class SliceAndSend {
       }
 
       // Upload
-      const result = await printer.uploadFile(gcodeFilePath, options);
+      const result = await printer.uploadFile(gcodeFilePath, options || {});
       
       return result;
     } catch (error) {

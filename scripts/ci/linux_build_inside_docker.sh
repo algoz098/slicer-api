@@ -18,8 +18,8 @@ docker run --rm \
     apt-get update
     # Base tools + sudo + build tools required by Orca deps (autoreconf/aclocal, libtool, gettext, texinfo, file)
     apt-get install -y build-essential ninja-build curl git git-lfs pkg-config ca-certificates gnupg cmake sudo autoconf automake libtool gettext texinfo file
-    # Node.js 20 (for cmake-js / npm)
-    curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+    # Node.js 24 (for cmake-js / npm)
+    curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
     apt-get install -y nodejs
     git lfs install || true
     # LFS objects already materialized on host via volume mount; no need to pull inside container

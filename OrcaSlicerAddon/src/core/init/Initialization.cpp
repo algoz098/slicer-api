@@ -63,10 +63,14 @@ bool initialize_slic3r(const std::string& resources_path,
         if (fs::exists(fs::path(resources_path) / "custom_gcodes"))
             Slic3r::set_custom_gcodes_dir((fs::path(resources_path) / "custom_gcodes").string());
 
-        // Logging level from env
-        unsigned int lvl = 4;
-        if (const char* lv = std::getenv("ORCACLI_LOGLEVEL")) { try { lvl = (unsigned int)std::stoi(lv); } catch (...) {} }
-        Slic3r::set_logging_level(lvl);
+        // Logging level from env (only override if ORCACLI_LOGLEVEL is explicitly set,
+        // so EngineAPI's ORCACLI_LOG_LEVEL / ORCACLI_QUIET configuration is preserved)
+        if (const char* lv = std::getenv("ORCACLI_LOGLEVEL")) {
+            try {
+                unsigned int lvl = (unsigned int)std::stoi(lv);
+                Slic3r::set_logging_level(lvl);
+            } catch (...) {}
+        }
 
         // Disable any env-driven autoloads (API-only control)
         (void)truthy_env; // keep helper used conditionally

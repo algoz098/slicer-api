@@ -15,9 +15,12 @@ import {
 import type { Application } from '../../../declarations'
 import { SlicerModelInfoService, getOptions } from './model-info.class'
 import { slicerModelInfoPath, slicerModelInfoMethods } from './model-info.shared'
+import { cleanupMultipartOnErrorHook, createPreValidationHook } from '../upload-utils'
 
 export * from './model-info.class'
 export * from './model-info.schema'
+
+const ensureObjectData = createPreValidationHook({})
 
 // A configure function that registers the service and its hooks via `app.configure`
 export const slicerModelInfo = (app: Application) => {
@@ -40,6 +43,7 @@ export const slicerModelInfo = (app: Application) => {
       find: [],
       get: [],
       create: [
+        ensureObjectData,
         schemaHooks.validateData(slicerModelInfoDataValidator),
         schemaHooks.resolveData(slicerModelInfoDataResolver)
       ],
@@ -53,7 +57,7 @@ export const slicerModelInfo = (app: Application) => {
       all: []
     },
     error: {
-      all: []
+      all: [cleanupMultipartOnErrorHook]
     }
   })
 }

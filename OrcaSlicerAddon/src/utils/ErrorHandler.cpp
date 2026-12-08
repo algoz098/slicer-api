@@ -13,9 +13,13 @@ void ErrorHandler::setErrorHandler(ErrorHandlerFunc handler) {
 }
 
 void ErrorHandler::handleError(const CliException& exception) {
-    std::lock_guard<std::mutex> lock(s_handler_mutex);
-    if (s_error_handler) {
-        s_error_handler(exception);
+    ErrorHandlerFunc handler;
+    {
+        std::lock_guard<std::mutex> lock(s_handler_mutex);
+        handler = s_error_handler;
+    }
+    if (handler) {
+        handler(exception);
     }
 }
 

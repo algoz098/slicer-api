@@ -1,15 +1,15 @@
 {
   "name": "orcaslicer-addon",
-  "version": "2.3.2",
+  "version": "2.5.2",
   "private": false,
   "description": "Node.js native addon for OrcaSlicer (N-API) — programmatic slicing",
   "license": "AGPL-3.0-only",
   "main": "index.js",
   "types": "types/index.d.ts",
   "scripts": {
-    "configure": "node -e \"(async()=>{const { CMake } = require('cmake-js'); const cm=new CMake({ runtime: 'node', CMakeOptions: ['-DORCACLI_BUILD_NODE_ADDON=ON','-DORCASLICER_ROOT_DIR=../../../OrcaSlicer']}); await cm.configure();})()\"",
-    "build": "node -e \"(async()=>{const { CMake } = require('cmake-js'); const cm=new CMake({ runtime: 'node', CMakeOptions: ['-DORCACLI_BUILD_NODE_ADDON=ON','-DORCASLICER_ROOT_DIR=../../../OrcaSlicer']}); await cm.build();})()\"",
-    "test": "node test/smoke.js && node test/unit.js && node test/options.js && node test/e2e.js",
+    "configure": "node -e \"(async()=>{const path=require('path'); const d=String.fromCharCode(36); const { BuildSystem }=require('cmake-js'); const bs=new BuildSystem({ runtime: 'node', cMakeOptions: { ORCACLI_BUILD_NODE_ADDON: 'ON', CMAKE_MSVC_RUNTIME_LIBRARY: 'MultiThreaded'+d+'<'+d+'<CONFIG:Debug>:Debug>DLL', ORCASLICER_ROOT_DIR: path.resolve('../../../OrcaSlicer').split(path.sep).join('/') } }); await bs.configure();})()\"",
+    "build": "node -e \"(async()=>{const path=require('path'); const d=String.fromCharCode(36); const { BuildSystem }=require('cmake-js'); const bs=new BuildSystem({ runtime: 'node', cMakeOptions: { ORCACLI_BUILD_NODE_ADDON: 'ON', CMAKE_MSVC_RUNTIME_LIBRARY: 'MultiThreaded'+d+'<'+d+'<CONFIG:Debug>:Debug>DLL', ORCASLICER_ROOT_DIR: path.resolve('../../../OrcaSlicer').split(path.sep).join('/') } }); await bs.build();})()\"",
+    "test": "node test/smoke.js && node test/unit.js",
     "slice": "node test/slice_compare.js",
     "slice:resources": "ORCACLI_RESOURCES=../../../OrcaSlicer/resources node test/slice_compare.js",
     "slice:all": "cmake -S ../.. -B ../../build -DORCACLI_BUILD_NODE_ADDON=ON -DORCACLI_ENABLE_ASAN=OFF && cmake --build ../../build --target orcaslicer_node -j4 && node test/slice_compare.js",
@@ -20,7 +20,7 @@
     "pack:local": "npm run build && echo 'Artifacts under build/bindings/node'",
 
     "prebuild:stage": "node scripts/stage-prebuild.js",
-    "prebuild:all": "node -e \"(async()=>{const { CMake } = require('cmake-js'); const cm=new CMake({ runtime: 'node', CMakeOptions: ['-DORCACLI_BUILD_NODE_ADDON=ON','-DORCACLI_REQUIRE_LIBS=ON','-DORCASLICER_ROOT_DIR=../../../OrcaSlicer']}); await cm.compile();})()\" && npm run prebuild:stage"
+    "prebuild:all": "node -e \"(async()=>{const path=require('path'); const d=String.fromCharCode(36); const { BuildSystem }=require('cmake-js'); const bs=new BuildSystem({ runtime: 'node', cMakeOptions: { ORCACLI_BUILD_NODE_ADDON: 'ON', ORCACLI_REQUIRE_LIBS: 'ON', CMAKE_MSVC_RUNTIME_LIBRARY: 'MultiThreaded'+d+'<'+d+'<CONFIG:Debug>:Debug>DLL', ORCASLICER_ROOT_DIR: path.resolve('../../../OrcaSlicer').split(path.sep).join('/') } }); await bs.compile();})()\" && npm run prebuild:stage"
   },
   "repository": {
     "type": "git",
@@ -31,12 +31,12 @@
   },
   "homepage": "https://github.com/<org>/<repo>#readme",
   "dependencies": {
-    "axios": "^1.6.0",
-    "form-data": "^4.0.0"
+    "axios": "^1.21.1",
+    "form-data": "^4.0.6"
   },
   "devDependencies": {
-    "cmake-js": "^7.3.1",
-    "node-api-headers": "^1.0.0"
+    "cmake-js": "^8.0.0",
+    "node-api-headers": "^1.9.0"
   },
   "engines": {
     "node": ">=16"

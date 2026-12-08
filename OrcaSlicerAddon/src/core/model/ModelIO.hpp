@@ -21,6 +21,12 @@ bool load_stl(const std::string& filename,
               Slic3r::Model& model,
               std::string& last_error);
 
+// Load an OBJ mesh into the provided model.
+// Returns true on success, false on failure and sets last_error.
+bool load_obj(const std::string& filename,
+              Slic3r::Model& model,
+              std::string& last_error);
+
 // Ensure the model has at least one object and at least one instance per object.
 // Returns true on success, false if model has no objects (sets last_error accordingly).
 bool ensure_default_instances(Slic3r::Model& model,

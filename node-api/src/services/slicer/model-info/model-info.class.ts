@@ -14,6 +14,7 @@ import type {
 } from './model-info.schema'
 import { BadRequest } from '@feathersjs/errors'
 import { withSilencedLogging } from '../logging-guard'
+import { cleanupTempFiles, resolveSlicerInput } from '../upload-utils'
 
 export type { SlicerModelInfo, SlicerModelInfoData, SlicerModelInfoPatch, SlicerModelInfoQuery }
 
@@ -58,68 +59,28 @@ export class SlicerModelInfoService<ServiceParams extends SlicerModelInfoParams 
       throw new Error('OrcaSlicer addon not loaded')
     }
 
-    const reqField = data.field ?? 'file'
-    const anyParams: any = params ?? {}
-
-    const filesContainer =
-      anyParams?.koa?.request?.files ?? anyParams?.files ?? anyParams?.koa?.ctx?.request?.files
-
-    let fileObj: any | undefined
-    if (filesContainer) {
-      fileObj = filesContainer[reqField] ?? filesContainer.file
-      if (Array.isArray(fileObj)) fileObj = fileObj[0]
-      if (!fileObj && typeof filesContainer === 'object') {
-        const first = Object.values(filesContainer)[0]
-        fileObj = Array.isArray(first) ? first[0] : first
-      }
-    }
-
-    let inputPath: string | undefined = data.filePath
-    let originalFilename: string | undefined
-
-    if (fileObj) {
-      inputPath = fileObj.filepath || fileObj.path || fileObj.tempFilePath || inputPath
-      originalFilename = fileObj.originalFilename || fileObj.name || fileObj.filename
-    }
-
-    if (inputPath && !fileObj) {
-      let resolved: string
-      try {
-        resolved = fs.realpathSync(path.resolve(inputPath))
-      } catch {
-        throw new BadRequest('Input file not found or not accessible')
-      }
-      const tmpDir = os.tmpdir()
-      const prefix = tmpDir.endsWith(path.sep) ? tmpDir : tmpDir + path.sep
-      if (!resolved.startsWith(prefix)) {
-        throw new BadRequest('filePath must be within the temp directory or use multipart upload')
-      }
-      inputPath = resolved
-    }
-
-    if (!inputPath) {
-      throw new BadRequest('Nenhum arquivo recebido. Envie um multipart field "file" ou informe "filePath".')
-    }
-
-    if (!fs.existsSync(inputPath)) {
-      throw new BadRequest('Input file not found')
-    }
+    const { inputPath, originalFilename, allUploadedPaths } = resolveSlicerInput(data, params)
 
     // Copy to safe temp path to ensure simple filename for the addon
-    const ext = path.extname(originalFilename ?? inputPath) || '.stl'
+    const origExt = originalFilename ? path.extname(originalFilename) : ''
+    const pathExt = path.extname(inputPath)
+    const ext = (origExt || pathExt || '.stl').toLowerCase()
     const safeInputPath = path.join(os.tmpdir(), `model-info-${randomUUID()}${ext}`)
-    fs.copyFileSync(inputPath, safeInputPath)
 
     try {
-      const info = await withSilencedLogging(orca, () => (orca as any).getModelInfo(safeInputPath))
+      fs.copyFileSync(inputPath, safeInputPath)
+      const info: any = await withSilencedLogging(orca, () => (orca as any).getModelInfo(safeInputPath))
 
       if (!info) {
         throw new Error('Model info retrieval returned no data')
       }
 
+      const resolvedFilename =
+        originalFilename || path.basename(inputPath) || (typeof info.filename === 'string' && info.filename) || undefined
+
       return {
         id: randomUUID(),
-        filename: originalFilename,
+        filename: resolvedFilename,
         objectCount: info.objectCount ?? 0,
         triangleCount: info.triangleCount ?? 0,
         volume: info.volume ?? 0,
@@ -127,26 +88,26 @@ export class SlicerModelInfoService<ServiceParams extends SlicerModelInfoParams 
         isValid: info.isValid ?? true
       }
     } catch (err: any) {
-      const msg = String(err?.message ?? err ?? '')
+      if (err instanceof BadRequest) throw err
+      const rawMsg =
+        err instanceof Error ? err.message : typeof err === 'string' ? err : String(err ?? '')
+      const msg = rawMsg && rawMsg !== 'null' ? rawMsg : 'Model info retrieval failed'
       const lower = msg.toLowerCase()
 
-      if (lower.includes('unknown') || lower.includes('invalid') || lower.includes('unrecognized') || lower.includes('failed to set')) {
-        throw new BadRequest(`Invalid option(s): ${msg}`)
+      if (
+        lower.includes('unsupported file format') ||
+        lower.includes('failed to read') ||
+        lower.includes('failed to load') ||
+        lower.includes('empty') ||
+        lower.includes('invalid') ||
+        lower.includes('no objects') ||
+        lower.includes('not found')
+      ) {
+        throw new BadRequest(msg, { code: 'INVALID_MODEL' })
       }
-      throw new Error(msg || 'Model info retrieval failed')
+      throw new Error(msg)
     } finally {
-      try {
-        fs.unlinkSync(safeInputPath)
-      } catch {
-        // best-effort cleanup
-      }
-      if (fileObj) {
-        try {
-          fs.unlinkSync(inputPath)
-        } catch {
-          // best-effort cleanup
-        }
-      }
+      await cleanupTempFiles([safeInputPath, ...allUploadedPaths])
     }
   }
 

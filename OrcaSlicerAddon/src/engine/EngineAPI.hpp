@@ -3,6 +3,18 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#if defined(_WIN32)
+  #if defined(ORCACLI_ENGINE_EXPORTS)
+    #define ORCACLI_API __declspec(dllexport)
+  #else
+    #define ORCACLI_API __declspec(dllimport)
+  #endif
+#elif defined(__GNUC__) || defined(__clang__)
+  #define ORCACLI_API __attribute__((visibility("default")))
+#else
+  #define ORCACLI_API
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -58,28 +70,28 @@ typedef struct {
 } orcacli_slice_params;
 
 // Lifecycle
-orcacli_handle orcacli_create();
-void orcacli_destroy(orcacli_handle h);
+ORCACLI_API orcacli_handle orcacli_create();
+ORCACLI_API void orcacli_destroy(orcacli_handle h);
 
 // Operations
-orcacli_operation_result orcacli_initialize(orcacli_handle h, const char* resources_path);
-orcacli_operation_result orcacli_load_model(orcacli_handle h, const char* filename);
-orcacli_model_info       orcacli_get_model_info(orcacli_handle h);
-orcacli_operation_result orcacli_slice(orcacli_handle h, const orcacli_slice_params* params);
+ORCACLI_API orcacli_operation_result orcacli_initialize(orcacli_handle h, const char* resources_path);
+ORCACLI_API orcacli_operation_result orcacli_load_model(orcacli_handle h, const char* filename);
+ORCACLI_API orcacli_model_info       orcacli_get_model_info(orcacli_handle h);
+ORCACLI_API orcacli_operation_result orcacli_slice(orcacli_handle h, const orcacli_slice_params* params);
 
 // Vendor lazy loading (must be called after orcacli_initialize)
-orcacli_operation_result orcacli_load_vendor(orcacli_handle h, const char* vendor_id);
+ORCACLI_API orcacli_operation_result orcacli_load_vendor(orcacli_handle h, const char* vendor_id);
 
 // Metadata
-const char* orcacli_version(); // static string, no free required
+ORCACLI_API const char* orcacli_version(); // static string, no free required
 
 // Global logging control (toggle stdout/stderr redirection without touching orcaslicer/ sources)
-void orcacli_set_logging_silenced(bool silent);
+ORCACLI_API void orcacli_set_logging_silenced(bool silent);
 
 // Memory management helpers
-void orcacli_free_string(const char* s);
-void orcacli_free_model_info(orcacli_model_info* mi);
-void orcacli_free_result(orcacli_operation_result* r);
+ORCACLI_API void orcacli_free_string(const char* s);
+ORCACLI_API void orcacli_free_model_info(orcacli_model_info* mi);
+ORCACLI_API void orcacli_free_result(orcacli_operation_result* r);
 
 #ifdef __cplusplus
 } // extern "C"

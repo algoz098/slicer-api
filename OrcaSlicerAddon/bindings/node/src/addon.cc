@@ -14,6 +14,12 @@
 #include <cstring>
 #include <filesystem>
 #if defined(_WIN32)
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
   #include <windows.h>
 #else
   #include <dlfcn.h>
@@ -24,19 +30,25 @@
 #include <fstream>
 #include <iostream>
 #include <regex>
+#include <sstream>
+#include <iomanip>
+#include <cctype>
 
 
 
 // Global silent switch based on environment
 static bool addon_is_silent() {
-  static bool inited = false;
-  static bool silent = false;
-  if (!inited) {
+  static const bool silent = []() {
     const char* v = std::getenv("ORCA_ADDON_LOG");
     const char* s = std::getenv("ORCACLI_SILENT");
-    silent = (v && std::string(v) == "off") || (s && std::string(s) == "1");
-    inited = true;
-  }
+    bool off = false;
+    if (v) {
+      std::string vs(v);
+      for (char& c : vs) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      off = (vs == "off");
+    }
+    return off || (s && std::string(s) == "1");
+  }();
   return silent;
 }
 
@@ -124,16 +136,41 @@ struct FFI {
 
 static FFI g_ffi;
 
+#if defined(_WIN32)
+static std::wstring utf8_to_wide(const std::string& s) {
+  if (s.empty()) return std::wstring();
+  int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+  if (needed <= 0) return std::wstring();
+  std::wstring w(static_cast<size_t>(needed), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &w[0], needed);
+  return w;
+}
+
+static std::string wide_to_utf8(const std::wstring& w) {
+  if (w.empty()) return std::string();
+  int needed = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+  if (needed <= 0) return std::string();
+  std::string s(static_cast<size_t>(needed), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), &s[0], needed, nullptr, nullptr);
+  return s;
+}
+#endif
+
 static std::string module_dir_path() {
 #if defined(_WIN32)
   HMODULE hMod = nullptr;
-  if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                         (LPCSTR)&module_dir_path, &hMod)) {
-    char buf[MAX_PATH];
-    DWORD len = GetModuleFileNameA(hMod, buf, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) {
-      std::filesystem::path p(buf);
-      return p.parent_path().string();
+  if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         (LPCWSTR)&module_dir_path, &hMod)) {
+    std::vector<wchar_t> buf(MAX_PATH);
+    for (;;) {
+      DWORD len = GetModuleFileNameW(hMod, buf.data(), static_cast<DWORD>(buf.size()));
+      if (len == 0) break;
+      if (len < buf.size()) {
+        std::filesystem::path p(std::wstring(buf.data(), len));
+        return wide_to_utf8(p.parent_path().wstring());
+      }
+      if (buf.size() >= 32768) break;
+      buf.resize(buf.size() * 2);
     }
   }
   return std::string();
@@ -148,61 +185,86 @@ static std::string module_dir_path() {
 }
 
 static bool ensure_engine_loaded(std::string* err_out) {
-  if (g_ffi.lib) return true;
+  if (g_ffi.lib) {
+    if (!g_ffi.inst && g_ffi.create) {
+      g_ffi.inst = g_ffi.create();
+      if (!g_ffi.inst) {
+        if (err_out) *err_out = "Failed to create engine instance";
+        return false;
+      }
+    }
+    return true;
+  }
   ADDON_DEBUGF("DEBUG: [addon] ensure_engine_loaded: begin\n");
   const char* override = std::getenv("ORCACLI_ENGINE_PATH");
   std::vector<std::string> candidates;
   if (override && *override) candidates.emplace_back(override);
 #ifdef __APPLE__
-  const char* libname = "liborcacli_engine.dylib";
+  std::vector<const char*> libnames = {"liborcacli_engine.dylib"};
+#elif defined(_WIN32)
+  std::vector<const char*> libnames = {"orcacli_engine.dll", "liborcacli_engine.dll"};
 #else
-  const char* libname = "liborcacli_engine.so";
+  std::vector<const char*> libnames = {"liborcacli_engine.so"};
 #endif
   std::string mdir = module_dir_path();
   if (!mdir.empty()) {
+#if defined(_WIN32)
+    std::filesystem::path base(utf8_to_wide(mdir));
+    for (const char* libname : libnames) {
+      std::wstring wlib = utf8_to_wide(libname);
+      candidates.push_back(wide_to_utf8((base / wlib).lexically_normal().wstring()));
+      candidates.push_back(wide_to_utf8((base / L".." / wlib).lexically_normal().wstring()));
+      candidates.push_back(wide_to_utf8((base / L".." / L"src" / wlib).lexically_normal().wstring()));
+      candidates.push_back(wide_to_utf8((base / L".." / L".." / L"src" / wlib).lexically_normal().wstring()));
+      candidates.push_back(wide_to_utf8((base / L".." / L"bindings" / L"node" / wlib).lexically_normal().wstring()));
+      candidates.push_back(wide_to_utf8((base / L".." / L".." / L".." / L".." / L"build-ninja" / L"src" / wlib).lexically_normal().wstring()));
+    }
+#else
     std::filesystem::path base(mdir);
-    std::filesystem::path p1 = base / libname;                                  // <module>/lib...
-    std::filesystem::path p2 = base / ".." / "src" / libname;                  // <module>/../src/lib...
-    std::filesystem::path p3 = base / ".." / ".." / "src" / libname;          // <module>/../../src/lib...
-    std::filesystem::path p4 = base / ".." / "bindings" / "node" / libname;   // <module>/../bindings/node/lib...
-    // Also consider Ninja build output dir used in this repo layout
-    // From bindings/node/build/Release we need 4 levels up to reach OrcaSlicerAddon/build-ninja/src
-    std::filesystem::path p5 = base / ".." / ".." / ".." / ".." / "build-ninja" / "src" / libname; // <module>/../../../../build-ninja/src/lib...
-    // Prefer the Ninja engine (freshly built in this monorepo) before local copies to avoid stale engines during dev
-    candidates.push_back(p5.lexically_normal().string());
-    candidates.push_back(p1.lexically_normal().string());
-    candidates.push_back(p2.lexically_normal().string());
-    candidates.push_back(p3.lexically_normal().string());
-    candidates.push_back(p4.lexically_normal().string());
+    for (const char* libname : libnames) {
+      std::filesystem::path p1 = base / libname;                                  // <module>/lib...
+      std::filesystem::path p2 = base / ".." / "src" / libname;                  // <module>/../src/lib...
+      std::filesystem::path p3 = base / ".." / ".." / "src" / libname;          // <module>/../../src/lib...
+      std::filesystem::path p4 = base / ".." / "bindings" / "node" / libname;   // <module>/../bindings/node/lib...
+      std::filesystem::path p5 = base / ".." / ".." / ".." / ".." / "build-ninja" / "src" / libname; // fallback
+      candidates.push_back(p1.lexically_normal().string());
+      candidates.push_back(p2.lexically_normal().string());
+      candidates.push_back(p3.lexically_normal().string());
+      candidates.push_back(p4.lexically_normal().string());
+      candidates.push_back(p5.lexically_normal().string());
+    }
+#endif
   }
-  const char* last_err = nullptr; std::string last_path;
+  std::string last_err; std::string last_path;
   for (const auto& p : candidates) {
 #if defined(_WIN32)
-    g_ffi.lib = (void*)LoadLibraryA(p.c_str());
-    DWORD err = GetLastError();
+    std::wstring wp = utf8_to_wide(p);
+    std::filesystem::path fsp(wp);
+    DWORD flags = fsp.is_absolute() ? LOAD_WITH_ALTERED_SEARCH_PATH : 0;
+    HMODULE hLib = LoadLibraryExW(wp.c_str(), nullptr, flags);
+    if (!hLib && flags != 0) {
+      hLib = LoadLibraryW(wp.c_str());
+    }
+    g_ffi.lib = (void*)hLib;
+    DWORD err = g_ffi.lib ? 0 : GetLastError();
     ADDON_DEBUGF("DEBUG: [addon] ensure_engine_loaded: try '%s' => %p (win)\n", p.c_str(), g_ffi.lib);
     if (g_ffi.lib) break;
-    static std::string win_last_err;
-    if (err != 0) {
-      win_last_err = "Windows error " + std::to_string(err);
-      last_err = win_last_err.c_str();
-    } else {
-      last_err = nullptr;
-    }
+    last_err = (err != 0) ? ("Windows error " + std::to_string(err)) : std::string();
     last_path = p;
 #else
     g_ffi.lib = dlopen(p.c_str(), RTLD_NOW);
     const char* dlerr = g_ffi.lib ? nullptr : dlerror();
     ADDON_DEBUGF("DEBUG: [addon] ensure_engine_loaded: try '%s' => %p%s%s\n", p.c_str(), g_ffi.lib, dlerr?" err=":"", dlerr?dlerr:"");
     if (g_ffi.lib) break;
-    last_err = dlerr; last_path = p;
+    last_err = dlerr ? std::string(dlerr) : std::string();
+    last_path = p;
 #endif
   }
   if (!g_ffi.lib) {
     if (err_out) {
       std::string msg = "Failed to load engine library";
       if (!last_path.empty()) { msg += ": "; msg += last_path; }
-      if (last_err) { msg += " — "; msg += last_err; }
+      if (!last_err.empty()) { msg += " — "; msg += last_err; }
       *err_out = msg;
     }
     ADDON_DEBUGF("DEBUG: [addon] ensure_engine_loaded: failed: %s\n", err_out?err_out->c_str():"(no err_out)");
@@ -264,25 +326,50 @@ static bool ensure_engine_loaded(std::string* err_out) {
 
 static constexpr size_t MAX_STRING_BYTES = 64 * 1024 * 1024; // 64 MB
 
-static std::string get_string(napi_env env, napi_value v) {
-  // TEST ONLY: Avoid NAPI_CALL in helpers that don't return napi_value; handle errors locally.
+static bool get_string(napi_env env, napi_value v, std::string& out) {
+  napi_valuetype vt;
+  if (napi_typeof(env, v, &vt) != napi_ok || vt != napi_string) {
+    napi_throw_type_error(env, nullptr, "expected string");
+    return false;
+  }
   size_t len = 0;
   napi_status st = napi_get_value_string_utf8(env, v, nullptr, 0, &len);
-  if (st != napi_ok) { napi_throw_type_error(env, nullptr, "expected string"); return std::string(); }
+  if (st != napi_ok) { napi_throw_type_error(env, nullptr, "expected string"); return false; }
   if (len > MAX_STRING_BYTES) {
     napi_throw_range_error(env, nullptr, "String argument exceeds maximum length (64 MB)");
-    return std::string();
+    return false;
   }
   // Allocate len+1 to accommodate the N-API null terminator, then shrink to actual length.
   std::string s; s.resize(len + 1);
   size_t written = 0; st = napi_get_value_string_utf8(env, v, s.data(), s.size(), &written);
-  if (st != napi_ok) { napi_throw_type_error(env, nullptr, "failed to read string"); return std::string(); }
+  if (st != napi_ok) { napi_throw_type_error(env, nullptr, "failed to read string"); return false; }
   if (written <= s.size()) s.resize(written);
   if (s.find('\0') != std::string::npos) {
     napi_throw_error(env, nullptr, "String argument contains null byte");
-    return std::string();
+    return false;
   }
-  return s;
+  out = std::move(s);
+  return true;
+}
+
+static std::string format_number(double d) {
+  if (d == 0.0) d = 0.0;
+  std::ostringstream ss;
+  ss << std::setprecision(15) << d;
+  return ss.str();
+}
+
+static void reject_with_error(napi_env env, napi_deferred deferred, const char* msg) {
+  napi_value str = nullptr;
+  napi_value err = nullptr;
+  if (napi_create_string_utf8(env, msg ? msg : "Unknown error", NAPI_AUTO_LENGTH, &str) == napi_ok &&
+      napi_create_error(env, nullptr, str, &err) == napi_ok) {
+    napi_reject_deferred(env, deferred, err);
+    return;
+  }
+  if (str) {
+    napi_reject_deferred(env, deferred, str);
+  }
 }
 
 static bool get_bool(napi_env env, napi_value v, bool* out) {
@@ -306,9 +393,27 @@ static napi_value Initialize(napi_env env, napi_callback_info info) {
       napi_value v;
       bool has;
       NAPI_CALL(env, napi_has_named_property(env, args[0], "resourcesPath", &has));
-      if (has) { NAPI_CALL(env, napi_get_named_property(env, args[0], "resourcesPath", &v)); resourcesPath = get_string(env, v); }
+      if (has) {
+        NAPI_CALL(env, napi_get_named_property(env, args[0], "resourcesPath", &v));
+        napi_valuetype vt; NAPI_CALL(env, napi_typeof(env, v, &vt));
+        if (vt != napi_undefined && vt != napi_null) {
+          if (!get_string(env, v, resourcesPath)) return nullptr;
+        }
+      }
       NAPI_CALL(env, napi_has_named_property(env, args[0], "strict", &has));
-      if (has) { NAPI_CALL(env, napi_get_named_property(env, args[0], "strict", &v)); (void)get_bool(env, v, &strict); }
+      if (has) {
+        NAPI_CALL(env, napi_get_named_property(env, args[0], "strict", &v));
+        napi_valuetype vt; NAPI_CALL(env, napi_typeof(env, v, &vt));
+        if (vt == napi_boolean) {
+          (void)get_bool(env, v, &strict);
+        } else if (vt != napi_undefined && vt != napi_null) {
+          napi_throw_type_error(env, nullptr, "strict must be a boolean");
+          return nullptr;
+        }
+      }
+    } else if (t != napi_undefined && t != napi_null) {
+      napi_throw_type_error(env, nullptr, "options must be an object");
+      return nullptr;
     }
   }
 
@@ -386,39 +491,72 @@ static void InfoExecute(napi_env env, void* data) {
 static void InfoComplete(napi_env env, napi_status status, void* data) {
   s_pending_work_count--;
   InfoWork* w = static_cast<InfoWork*>(data);
-  if (status != napi_ok) { napi_value e; napi_create_string_utf8(env, "Async failure", NAPI_AUTO_LENGTH, &e); napi_reject_deferred(env, w->deferred, e); }
-  else if (!w->err.empty()) { napi_value e; napi_create_string_utf8(env, w->err.c_str(), NAPI_AUTO_LENGTH, &e); napi_reject_deferred(env, w->deferred, e); }
-  else {
-    napi_value obj; napi_create_object(env, &obj);
-    napi_value v;
-    napi_create_string_utf8(env, w->info.filename.c_str(), NAPI_AUTO_LENGTH, &v); napi_set_named_property(env, obj, "filename", v);
-    napi_create_uint32(env, (uint32_t)w->info.object_count, &v); napi_set_named_property(env, obj, "objectCount", v);
-    napi_create_uint32(env, (uint32_t)w->info.triangle_count, &v); napi_set_named_property(env, obj, "triangleCount", v);
-    napi_create_double(env, w->info.volume, &v); napi_set_named_property(env, obj, "volume", v);
-    napi_create_string_utf8(env, w->info.bounding_box.c_str(), NAPI_AUTO_LENGTH, &v); napi_set_named_property(env, obj, "boundingBox", v);
-    napi_get_boolean(env, w->info.is_valid, &v); napi_set_named_property(env, obj, "isValid", v);
-    napi_resolve_deferred(env, w->deferred, obj);
+  napi_handle_scope scope = nullptr;
+  napi_open_handle_scope(env, &scope);
+  if (status != napi_ok) {
+    reject_with_error(env, w->deferred, "Async failure");
+  } else if (!w->err.empty()) {
+    reject_with_error(env, w->deferred, w->err.c_str());
+  } else {
+    napi_value obj = nullptr, v = nullptr;
+    bool ok = (napi_create_object(env, &obj) == napi_ok);
+    ok = ok && (napi_create_string_utf8(env, w->info.filename.c_str(), NAPI_AUTO_LENGTH, &v) == napi_ok)
+            && (napi_set_named_property(env, obj, "filename", v) == napi_ok);
+    ok = ok && (napi_create_uint32(env, (uint32_t)w->info.object_count, &v) == napi_ok)
+            && (napi_set_named_property(env, obj, "objectCount", v) == napi_ok);
+    ok = ok && (napi_create_uint32(env, (uint32_t)w->info.triangle_count, &v) == napi_ok)
+            && (napi_set_named_property(env, obj, "triangleCount", v) == napi_ok);
+    ok = ok && (napi_create_double(env, w->info.volume, &v) == napi_ok)
+            && (napi_set_named_property(env, obj, "volume", v) == napi_ok);
+    ok = ok && (napi_create_string_utf8(env, w->info.bounding_box.c_str(), NAPI_AUTO_LENGTH, &v) == napi_ok)
+            && (napi_set_named_property(env, obj, "boundingBox", v) == napi_ok);
+    ok = ok && (napi_get_boolean(env, w->info.is_valid, &v) == napi_ok)
+            && (napi_set_named_property(env, obj, "isValid", v) == napi_ok);
+    if (ok) {
+      napi_resolve_deferred(env, w->deferred, obj);
+    } else {
+      reject_with_error(env, w->deferred, "Failed to construct ModelInfo result");
+    }
   }
-  napi_delete_async_work(env, w->work); delete w;
+  if (scope) napi_close_handle_scope(env, scope);
+  napi_delete_async_work(env, w->work);
+  delete w;
 }
 
 static napi_value GetModelInfo(napi_env env, napi_callback_info info) {
   size_t argc = 1; napi_value args[1]; napi_value thisArg; void* data; NAPI_CALL(env, napi_get_cb_info(env, info, &argc, args, &thisArg, &data));
   if (argc < 1) { napi_throw_type_error(env, nullptr, "file path is required"); return nullptr; }
-  std::string file = get_string(env, args[0]);
+  std::string file;
+  if (!get_string(env, args[0], file)) return nullptr;
+  if (file.empty()) { napi_throw_type_error(env, nullptr, "file path is required"); return nullptr; }
 
-  int prev = s_pending_work_count.load();
+  int prev = s_pending_work_count.fetch_add(1);
   if (prev >= MAX_PENDING_WORK) {
+    s_pending_work_count.fetch_sub(1);
     napi_throw_error(env, nullptr, "Too many pending slice requests. Please retry later.");
     return nullptr;
   }
 
   auto work = std::make_unique<InfoWork>(); work->file = std::move(file);
-  napi_value promise; NAPI_CALL(env, napi_create_promise(env, &work->deferred, &promise));
-  napi_value resource_name; napi_create_string_utf8(env, "getModelInfo", NAPI_AUTO_LENGTH, &resource_name);
-  NAPI_CALL(env, napi_create_async_work(env, nullptr, resource_name, InfoExecute, InfoComplete, work.get(), &work->work));
-  NAPI_CALL(env, napi_queue_async_work(env, work->work));
-  s_pending_work_count.fetch_add(1);
+  napi_value promise;
+  if (napi_create_promise(env, &work->deferred, &promise) != napi_ok) {
+    s_pending_work_count.fetch_sub(1);
+    napi_throw_error(env, nullptr, "Failed to create promise");
+    return nullptr;
+  }
+  napi_value resource_name;
+  if (napi_create_string_utf8(env, "getModelInfo", NAPI_AUTO_LENGTH, &resource_name) != napi_ok ||
+      napi_create_async_work(env, nullptr, resource_name, InfoExecute, InfoComplete, work.get(), &work->work) != napi_ok) {
+    s_pending_work_count.fetch_sub(1);
+    napi_throw_error(env, nullptr, "Failed to create async work");
+    return nullptr;
+  }
+  if (napi_queue_async_work(env, work->work) != napi_ok) {
+    s_pending_work_count.fetch_sub(1);
+    napi_delete_async_work(env, work->work);
+    napi_throw_error(env, nullptr, "Failed to queue async work");
+    return nullptr;
+  }
   work.release();
   return promise;
 }
@@ -507,17 +645,20 @@ static void SliceExecute(napi_env env, void* data) {
 static void SliceComplete(napi_env env, napi_status status, void* data) {
   s_pending_work_count--;
   SliceWork* w = static_cast<SliceWork*>(data);
-  if (status != napi_ok) { napi_value e; napi_create_string_utf8(env, "Async failure", NAPI_AUTO_LENGTH, &e); napi_reject_deferred(env, w->deferred, e); }
-  else if (!w->err.empty()) { napi_value e; napi_create_string_utf8(env, w->err.c_str(), NAPI_AUTO_LENGTH, &e); napi_reject_deferred(env, w->deferred, e); }
-  else {
-    napi_value obj, v;
-    napi_create_object(env, &obj);
-    // Always include output path (echoed from params)
-    napi_create_string_utf8(env, w->p.output_file.c_str(), NAPI_AUTO_LENGTH, &v);
-    napi_set_named_property(env, obj, "output", v);
+  napi_handle_scope scope = nullptr;
+  napi_open_handle_scope(env, &scope);
+  if (status != napi_ok) {
+    reject_with_error(env, w->deferred, "Async failure");
+  } else if (!w->err.empty()) {
+    reject_with_error(env, w->deferred, w->err.c_str());
+  } else {
+    napi_value obj = nullptr, v = nullptr;
+    bool ok = (napi_create_object(env, &obj) == napi_ok) &&
+              (napi_create_string_utf8(env, w->p.output_file.c_str(), NAPI_AUTO_LENGTH, &v) == napi_ok) &&
+              (napi_set_named_property(env, obj, "output", v) == napi_ok);
 
     // If the engine returned a JSON payload in message, parse and surface arrays
-    if (!w->msg.empty()) {
+    if (ok && !w->msg.empty() && w->msg[0] == '{') {
       try {
         napi_value global;
         if (napi_get_global(env, &global) == napi_ok) {
@@ -561,14 +702,105 @@ static void SliceComplete(napi_env env, napi_status status, void* data) {
       }
     }
 
-
     // Native stats from engine (no parsing)
-    if (w->est_time_sec >= 0.0) { napi_value nv; napi_create_double(env, w->est_time_sec, &nv); napi_set_named_property(env, obj, "estimatedTimeSec", nv); }
-    if (w->fil_used_grams >= 0.0) { napi_value nv; napi_create_double(env, w->fil_used_grams, &nv); napi_set_named_property(env, obj, "filamentUsedGrams", nv); }
+    if (ok && w->est_time_sec >= 0.0) {
+      napi_value nv;
+      if (napi_create_double(env, w->est_time_sec, &nv) == napi_ok) {
+        napi_set_named_property(env, obj, "estimatedTimeSec", nv);
+      }
+    }
+    if (ok && w->fil_used_grams >= 0.0) {
+      napi_value nv;
+      if (napi_create_double(env, w->fil_used_grams, &nv) == napi_ok) {
+        napi_set_named_property(env, obj, "filamentUsedGrams", nv);
+      }
+    }
 
-    napi_resolve_deferred(env, w->deferred, obj);
+    if (ok) {
+      napi_resolve_deferred(env, w->deferred, obj);
+    } else {
+      reject_with_error(env, w->deferred, "Failed to construct slice result");
+    }
   }
-  napi_delete_async_work(env, w->work); delete w;
+  if (scope) napi_close_handle_scope(env, scope);
+  napi_delete_async_work(env, w->work);
+  delete w;
+}
+
+static bool collect_kv_map(napi_env env, napi_value mapObj, std::vector<std::pair<std::string, std::string>>& dst) {
+  if (!mapObj) return true;
+  napi_valuetype vt;
+  if (napi_typeof(env, mapObj, &vt) != napi_ok || vt != napi_object) return true;
+  bool is_obj_array = false;
+  if (napi_is_array(env, mapObj, &is_obj_array) == napi_ok && is_obj_array) return true;
+
+  napi_value names;
+  if (napi_get_property_names(env, mapObj, &names) != napi_ok) return false;
+  uint32_t len = 0;
+  if (napi_get_array_length(env, names, &len) != napi_ok) return false;
+
+  for (uint32_t i = 0; i < len; ++i) {
+    napi_value k;
+    if (napi_get_element(env, names, i, &k) != napi_ok) return false;
+    std::string key;
+    if (!get_string(env, k, key)) return false;
+
+    napi_value v;
+    if (napi_get_property(env, mapObj, k, &v) != napi_ok) return false;
+    napi_valuetype vt2;
+    if (napi_typeof(env, v, &vt2) != napi_ok) return false;
+
+    std::string sval;
+    if (vt2 == napi_string) {
+      if (!get_string(env, v, sval)) return false;
+    } else if (vt2 == napi_boolean) {
+      bool b = false;
+      if (!get_bool(env, v, &b)) return false;
+      sval = b ? "1" : "0";
+    } else if (vt2 == napi_number) {
+      double d = 0;
+      if (napi_get_value_double(env, v, &d) != napi_ok) return false;
+      if (!std::isfinite(d)) continue;
+      sval = format_number(d);
+    } else if (vt2 == napi_object) {
+      bool is_array = false;
+      if (napi_is_array(env, v, &is_array) != napi_ok) return false;
+      if (!is_array) continue;
+      uint32_t arr_len = 0;
+      if (napi_get_array_length(env, v, &arr_len) != napi_ok) return false;
+      for (uint32_t j = 0; j < arr_len; ++j) {
+        napi_value elem;
+        if (napi_get_element(env, v, j, &elem) != napi_ok) return false;
+        napi_valuetype elem_type;
+        if (napi_typeof(env, elem, &elem_type) != napi_ok) return false;
+        std::string elem_str;
+        if (elem_type == napi_string) {
+          if (!get_string(env, elem, elem_str)) return false;
+        } else if (elem_type == napi_number) {
+          double d = 0;
+          if (napi_get_value_double(env, elem, &d) != napi_ok) return false;
+          if (!std::isfinite(d)) continue;
+          elem_str = format_number(d);
+        } else if (elem_type == napi_boolean) {
+          bool b = false;
+          if (!get_bool(env, elem, &b)) return false;
+          elem_str = b ? "1" : "0";
+        } else {
+          continue;
+        }
+        if (sval.size() + elem_str.size() + 1 > MAX_STRING_BYTES) {
+          napi_throw_range_error(env, nullptr, "Array option exceeds maximum length (64 MB)");
+          return false;
+        }
+        if (!sval.empty()) sval += ",";
+        sval += elem_str;
+      }
+    } else {
+      continue;
+    }
+    dst.emplace_back(std::move(key), std::move(sval));
+  }
+  return true;
 }
 
 static napi_value Slice(napi_env env, napi_callback_info info) {
@@ -578,150 +810,79 @@ static napi_value Slice(napi_env env, napi_callback_info info) {
 
   auto work = std::make_unique<SliceWork>();
   // Robust getters: only read strings if value is actually a string; ignore undefined/null.
-  auto set_str = [&](const char* key, std::string& dst){
-    bool has=false; napi_value v; napi_has_named_property(env, obj, key, &has);
+  auto set_str = [&](const char* key, std::string& dst) -> bool {
+    bool has = false; napi_value v;
+    if (napi_has_named_property(env, obj, key, &has) != napi_ok) return false;
     if (has) {
-      napi_get_named_property(env, obj, key, &v);
-      napi_valuetype vt; if (napi_typeof(env, v, &vt) == napi_ok && vt == napi_string) {
-        dst = get_string(env, v);
+      if (napi_get_named_property(env, obj, key, &v) != napi_ok) return false;
+      napi_valuetype vt;
+      if (napi_typeof(env, v, &vt) != napi_ok) return false;
+      if (vt == napi_string) {
+        if (!get_string(env, v, dst)) return false;
       }
     }
+    return true;
   };
-  auto set_int = [&](const char* key, int& dst){
-    bool has=false; napi_value v; napi_has_named_property(env, obj, key, &has);
+  auto set_int = [&](const char* key, int& dst) -> bool {
+    bool has = false; napi_value v;
+    if (napi_has_named_property(env, obj, key, &has) != napi_ok) return false;
     if (has) {
-      napi_get_named_property(env, obj, key, &v);
-      napi_valuetype vt; if (napi_typeof(env, v, &vt) == napi_ok) {
-        if (vt == napi_number) { double d=0; napi_get_value_double(env, v, &d); if (!std::isfinite(d)) return; if (d < (double)std::numeric_limits<int>::min() || d > (double)std::numeric_limits<int>::max()) return; dst = static_cast<int>(d); }
+      if (napi_get_named_property(env, obj, key, &v) != napi_ok) return false;
+      napi_valuetype vt;
+      if (napi_typeof(env, v, &vt) != napi_ok) return false;
+      if (vt == napi_number) {
+        double d = 0;
+        if (napi_get_value_double(env, v, &d) != napi_ok) return false;
+        if (!std::isfinite(d)) return true;
+        if (d < (double)std::numeric_limits<int>::min() || d > (double)std::numeric_limits<int>::max()) return true;
+        dst = static_cast<int>(d);
       }
     }
+    return true;
   };
-  auto set_bool = [&](const char* key, bool& dst){ bool has=false; napi_value v; napi_has_named_property(env, obj, key, &has); if(has){ napi_get_named_property(env, obj, key, &v); get_bool(env, v, &dst);} };
-
-  set_str("input", work->p.input_file);
-  set_str("output", work->p.output_file);
-  set_int("plate", work->p.plate_index);
-  set_bool("verbose", work->p.verbose);
-  set_bool("dryRun", work->p.dry_run);
-  // Behavior flags
-  set_bool("autoRealignIfNeeded", work->p.auto_realign_if_needed);
-  set_bool("center", work->p.center_on_bed);
-
-  // Collect options from params.options and params.custom
-  // Supports: string, number, boolean, and arrays (serialized with semicolon separator for OrcaSlicer)
-  auto collect_kv = [&](napi_value mapObj){
-    if (!mapObj) return;
-    napi_valuetype vt; if (napi_typeof(env, mapObj, &vt) != napi_ok || vt != napi_object) return;
-    napi_value names; NAPI_CALL_VOID(env, napi_get_property_names(env, mapObj, &names));
-    uint32_t len=0; NAPI_CALL_VOID(env, napi_get_array_length(env, names, &len));
-    for (uint32_t i=0;i<len;++i){
-      napi_value k; NAPI_CALL_VOID(env, napi_get_element(env, names, i, &k));
-      std::string key = get_string(env, k);
-      napi_value v; NAPI_CALL_VOID(env, napi_get_named_property(env, mapObj, key.c_str(), &v));
-      napi_valuetype vt2; NAPI_CALL_VOID(env, napi_typeof(env, v, &vt2));
-      std::string sval;
-      if (vt2 == napi_string) {
-        sval = get_string(env, v);
-      } else if (vt2 == napi_boolean) {
-        bool b=false; get_bool(env, v, &b); sval = b?"1":"0";
-      } else if (vt2 == napi_number) {
-        double d=0; napi_get_value_double(env, v, &d); if (!std::isfinite(d)) continue; sval = std::to_string(d);
-      } else {
-        // Check if it's an array - serialize elements with comma separator
-        bool is_array = false;
-        napi_is_array(env, v, &is_array);
-        if (is_array) {
-          uint32_t arr_len = 0;
-          napi_get_array_length(env, v, &arr_len);
-          for (uint32_t j = 0; j < arr_len; ++j) {
-            napi_value elem;
-            napi_get_element(env, v, j, &elem);
-            napi_valuetype elem_type;
-            napi_typeof(env, elem, &elem_type);
-            std::string elem_str;
-            if (elem_type == napi_string) {
-              elem_str = get_string(env, elem);
-            } else if (elem_type == napi_number) {
-              double d = 0; napi_get_value_double(env, elem, &d); if (!std::isfinite(d)) continue; elem_str = std::to_string(d);
-            } else if (elem_type == napi_boolean) {
-              bool b = false; get_bool(env, elem, &b); elem_str = b ? "1" : "0";
-            } else {
-              continue;
-            }
-            if (sval.size() + elem_str.size() + 1 > MAX_STRING_BYTES) {
-              continue;
-            }
-            if (!sval.empty()) sval += ",";
-            sval += elem_str;
-          }
-        } else {
-          continue; // ignore other types
-        }
-      }
-      work->opts.emplace_back(std::move(key), std::move(sval));
+  auto set_bool = [&](const char* key, bool& dst) -> bool {
+    bool has = false; napi_value v;
+    if (napi_has_named_property(env, obj, key, &has) != napi_ok) return false;
+    if (has) {
+      if (napi_get_named_property(env, obj, key, &v) != napi_ok) return false;
+      get_bool(env, v, &dst);
     }
+    return true;
   };
-  bool has=false; napi_value map;
-  // params.profile → base profile, applied before 3MF (3MF overrides these)
-  auto collect_profile_kv = [&](napi_value mapObj){
-    if (!mapObj) return;
-    napi_valuetype vt; if (napi_typeof(env, mapObj, &vt) != napi_ok || vt != napi_object) return;
-    napi_value names; NAPI_CALL_VOID(env, napi_get_property_names(env, mapObj, &names));
-    uint32_t len=0; NAPI_CALL_VOID(env, napi_get_array_length(env, names, &len));
-    for (uint32_t i=0;i<len;++i){
-      napi_value k; NAPI_CALL_VOID(env, napi_get_element(env, names, i, &k));
-      std::string key = get_string(env, k);
-      napi_value v; NAPI_CALL_VOID(env, napi_get_named_property(env, mapObj, key.c_str(), &v));
-      napi_valuetype vt2; NAPI_CALL_VOID(env, napi_typeof(env, v, &vt2));
-      std::string sval;
-      if (vt2 == napi_string) {
-        sval = get_string(env, v);
-      } else if (vt2 == napi_boolean) {
-        bool b=false; get_bool(env, v, &b); sval = b?"1":"0";
-      } else if (vt2 == napi_number) {
-        double d=0; napi_get_value_double(env, v, &d); if (!std::isfinite(d)) continue; sval = std::to_string(d);
-      } else {
-        bool is_array = false;
-        napi_is_array(env, v, &is_array);
-        if (is_array) {
-          uint32_t arr_len = 0;
-          napi_get_array_length(env, v, &arr_len);
-          for (uint32_t j = 0; j < arr_len; ++j) {
-            napi_value elem; napi_get_element(env, v, j, &elem);
-            napi_valuetype et; napi_typeof(env, elem, &et);
-            std::string es;
-            if (et == napi_string) es = get_string(env, elem);
-            else if (et == napi_number) { double d=0; napi_get_value_double(env, elem, &d); if (!std::isfinite(d)) continue; es=std::to_string(d); }
-            else if (et == napi_boolean) { bool b=false; get_bool(env, elem, &b); es=b?"1":"0"; }
-            else continue;
-            if (sval.size() + es.size() + 1 > MAX_STRING_BYTES) {
-              continue;
-            }
-            if (!sval.empty()) sval += ",";
-            sval += es;
-          }
-        } else { continue; }
-      }
-      work->profile_opts.emplace_back(std::move(key), std::move(sval));
-    }
-  };
-  napi_has_named_property(env, obj, "profile", &has); if (has) { napi_get_named_property(env, obj, "profile", &map); collect_profile_kv(map); }
-  // params.options / params.custom → explicit overrides, applied after 3MF (highest priority)
-  napi_has_named_property(env, obj, "options", &has); if (has) { napi_get_named_property(env, obj, "options", &map); collect_kv(map); }
-  napi_has_named_property(env, obj, "custom", &has);  if (has) { napi_get_named_property(env, obj, "custom",  &map); collect_kv(map); }
-  // Also support "customSettings" as an alias for "custom" (used by weslicer API)
-  napi_has_named_property(env, obj, "customSettings", &has); if (has) { napi_get_named_property(env, obj, "customSettings", &map); collect_kv(map); }
 
-  {
-    bool has_exception = false;
-    napi_is_exception_pending(env, &has_exception);
-    if (has_exception) {
-      napi_value ex;
-      napi_get_and_clear_last_exception(env, &ex);
-      work.reset();
+  if (!set_str("input", work->p.input_file) ||
+      !set_str("output", work->p.output_file) ||
+      !set_int("plate", work->p.plate_index) ||
+      !set_bool("verbose", work->p.verbose) ||
+      !set_bool("dryRun", work->p.dry_run) ||
+      !set_bool("autoRealignIfNeeded", work->p.auto_realign_if_needed) ||
+      !set_bool("center", work->p.center_on_bed)) {
+    bool pending = false;
+    if (napi_is_exception_pending(env, &pending) != napi_ok || !pending) {
+      napi_throw_error(env, nullptr, "Failed to read slice parameters");
+    }
+    return nullptr;
+  }
+
+  auto read_map_prop = [&](const char* prop, std::vector<std::pair<std::string, std::string>>& dst) -> bool {
+    bool has = false; napi_value map;
+    if (napi_has_named_property(env, obj, prop, &has) != napi_ok) return false;
+    if (!has) return true;
+    if (napi_get_named_property(env, obj, prop, &map) != napi_ok) return false;
+    return collect_kv_map(env, map, dst);
+  };
+
+  // params.profile -> base profile, applied before 3MF (3MF overrides these)
+  // params.options / params.custom / params.customSettings -> explicit overrides, applied after 3MF
+  if (!read_map_prop("profile", work->profile_opts) ||
+      !read_map_prop("options", work->opts) ||
+      !read_map_prop("custom", work->opts) ||
+      !read_map_prop("customSettings", work->opts)) {
+    bool pending = false;
+    if (napi_is_exception_pending(env, &pending) != napi_ok || !pending) {
       napi_throw_error(env, nullptr, "Failed to process slice options");
-      return nullptr;
     }
+    return nullptr;
   }
 
   if (work->p.verbose) {
@@ -732,17 +893,32 @@ static napi_value Slice(napi_env env, napi_callback_info info) {
   if (work->p.input_file.empty()) { napi_throw_type_error(env, nullptr, "params.input is required"); return nullptr; }
   if (work->p.output_file.empty()) { napi_throw_type_error(env, nullptr, "params.output is required"); return nullptr; }
 
-  int prev = s_pending_work_count.load();
+  int prev = s_pending_work_count.fetch_add(1);
   if (prev >= MAX_PENDING_WORK) {
+    s_pending_work_count.fetch_sub(1);
     napi_throw_error(env, nullptr, "Too many pending slice requests. Please retry later.");
     return nullptr;
   }
 
-  napi_value promise; NAPI_CALL(env, napi_create_promise(env, &work->deferred, &promise));
-  napi_value resource_name; napi_create_string_utf8(env, "slice", NAPI_AUTO_LENGTH, &resource_name);
-  NAPI_CALL(env, napi_create_async_work(env, nullptr, resource_name, SliceExecute, SliceComplete, work.get(), &work->work));
-  NAPI_CALL(env, napi_queue_async_work(env, work->work));
-  s_pending_work_count.fetch_add(1);
+  napi_value promise;
+  if (napi_create_promise(env, &work->deferred, &promise) != napi_ok) {
+    s_pending_work_count.fetch_sub(1);
+    napi_throw_error(env, nullptr, "Failed to create promise");
+    return nullptr;
+  }
+  napi_value resource_name;
+  if (napi_create_string_utf8(env, "slice", NAPI_AUTO_LENGTH, &resource_name) != napi_ok ||
+      napi_create_async_work(env, nullptr, resource_name, SliceExecute, SliceComplete, work.get(), &work->work) != napi_ok) {
+    s_pending_work_count.fetch_sub(1);
+    napi_throw_error(env, nullptr, "Failed to create async work");
+    return nullptr;
+  }
+  if (napi_queue_async_work(env, work->work) != napi_ok) {
+    s_pending_work_count.fetch_sub(1);
+    napi_delete_async_work(env, work->work);
+    napi_throw_error(env, nullptr, "Failed to queue async work");
+    return nullptr;
+  }
   work.release();
   return promise;
 }
@@ -752,7 +928,9 @@ static napi_value LoadVendor(napi_env env, napi_callback_info info) {
   size_t argc = 1; napi_value args[1]; napi_value thisArg; void* data;
   NAPI_CALL(env, napi_get_cb_info(env, info, &argc, args, &thisArg, &data));
   if (argc < 1) { napi_throw_type_error(env, nullptr, "vendorId is required"); return nullptr; }
-  std::string vendorId = get_string(env, args[0]);
+  std::string vendorId;
+  if (!get_string(env, args[0], vendorId)) return nullptr;
+  if (vendorId.empty()) { napi_throw_type_error(env, nullptr, "vendorId is required"); return nullptr; }
   std::lock_guard<std::mutex> lk(g_mutex);
   std::string err;
   if (!ensure_engine_loaded(&err)) { napi_throw_error(env, nullptr, err.c_str()); return nullptr; }
@@ -773,25 +951,27 @@ static napi_value LoadVendor(napi_env env, napi_callback_info info) {
 // shutdown(): cleans up engine state deterministically
 static napi_value Shutdown(napi_env env, napi_callback_info info) {
   (void)info;
-  std::lock_guard<std::mutex> lk(g_mutex);
-  if (g_ffi.lib && g_ffi.set_logging_silenced) {
-    try { g_ffi.set_logging_silenced(false); } catch (...) {}
-  }
-  if (g_ffi.inst && g_ffi.destroy) {
-    try { g_ffi.destroy(g_ffi.inst); } catch (...) {}
-    g_ffi.inst = nullptr;
-  }
-  g_current_resources.clear();
-  // Reset the FFI so ensure_engine_loaded will reload
-  if (g_ffi.lib) {
+  {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (g_ffi.lib && g_ffi.set_logging_silenced) {
+      try { g_ffi.set_logging_silenced(false); } catch (...) {}
+    }
+    if (g_ffi.inst && g_ffi.destroy) {
+      try { g_ffi.destroy(g_ffi.inst); } catch (...) {}
+      g_ffi.inst = nullptr;
+    }
+    g_current_resources.clear();
+    // Reset the FFI so ensure_engine_loaded will reload
+    if (g_ffi.lib) {
 #if defined(_WIN32)
-    FreeLibrary((HMODULE)g_ffi.lib);
+      FreeLibrary((HMODULE)g_ffi.lib);
 #else
-    dlclose(g_ffi.lib);
+      dlclose(g_ffi.lib);
 #endif
-    g_ffi = FFI{};
+      g_ffi = FFI{};
+    }
   }
-  napi_value undef; napi_get_undefined(env, &undef); return undef;
+  napi_value undef; NAPI_CALL(env, napi_get_undefined(env, &undef)); return undef;
 }
 
 // setLoggingSilenced(silent: boolean)
@@ -800,8 +980,11 @@ static napi_value SetLoggingSilenced(napi_env env, napi_callback_info info) {
   NAPI_CALL(env, napi_get_cb_info(env, info, &argc, args, &thisArg, &data));
   if (argc < 1) { napi_throw_type_error(env, nullptr, "silent boolean is required"); return nullptr; }
   bool silent=false; if (!get_bool(env, args[0], &silent)) { napi_throw_type_error(env, nullptr, "silent must be boolean"); return nullptr; }
-  if (g_ffi.lib && g_ffi.set_logging_silenced) {
-    try { g_ffi.set_logging_silenced(silent); } catch (...) {}
+  {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (g_ffi.lib && g_ffi.set_logging_silenced) {
+      try { g_ffi.set_logging_silenced(silent); } catch (...) {}
+    }
   }
   napi_value undef; NAPI_CALL(env, napi_get_undefined(env, &undef)); return undef;
 }

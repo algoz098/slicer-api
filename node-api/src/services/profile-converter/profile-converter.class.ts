@@ -7,6 +7,7 @@ import * as path from 'node:path'
 import * as os from 'node:os'
 
 import type { Application } from '../../declarations'
+import { resolveProfileConfig, type ProfileType } from '../profiles/profiles.class'
 import type {
   ProfileConverter,
   ProfileConverterData,
@@ -22,26 +23,72 @@ export interface ProfileConverterServiceOptions {
 
 export interface ProfileConverterParams extends Params<ProfileConverterQuery> {}
 
+const PRESET_METADATA_KEYS = new Set([
+  'name',
+  'version',
+  'force_update',
+  'description',
+  'inherits',
+  'from',
+  'is_custom_defined',
+  'instantiation',
+  'setting_id',
+  'type',
+  'include'
+])
+
+const SUPPORTED_ARCHIVE_EXTS = new Set(['.zip', '.orca', '.orca_profile', '.orca_printer', '.orca_filament'])
+const MAX_BASE64_ZIP_CHARS = 10_000_000
+
 // Helpers
 function isLikelyBase64Zip(s: string): boolean {
-  // UEsDB is 'PK' in base64; also check raw 'PK' header
   if (!s || typeof s !== 'string') return false
-  return s.startsWith('UEsDB') || s.startsWith('PK\u0003\u0004') || s.startsWith('PK')
+  return s.startsWith('UEsDB')
 }
 
 function isFilePath(s: string): boolean {
   if (typeof s !== 'string') return false
-  // crude check: contains path separator or ends with a known extension
   return /[\\/]/.test(s) || /\.(json|ini|zip|orca|orca_profile|orca_printer|orca_filament)$/i.test(s)
 }
 
+function isPlainObject(v: unknown): v is Record<string, any> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+}
+
+function safeRealpath(target: string): string | null {
+  try {
+    return fssync.realpathSync(target)
+  } catch {
+    return null
+  }
+}
+
+function isInsideDir(targetReal: string, baseReal: string): boolean {
+  const prefix = baseReal.endsWith(path.sep) ? baseReal : baseReal + path.sep
+  return targetReal.startsWith(prefix)
+}
+
+function parseJsonObject(text: string, errorMessage: string): Record<string, any> {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new BadRequest(errorMessage)
+  }
+  if (!isPlainObject(parsed)) {
+    throw new BadRequest('Preset must be a JSON object')
+  }
+  return parsed
+}
+
 function coerceValue(v: unknown): string | number | boolean {
-  if (typeof v === 'boolean' || typeof v === 'number') return v
+  if (typeof v === 'boolean') return v
+  if (typeof v === 'number') return Number.isFinite(v) ? v : String(v)
   if (v === null || v === undefined) return ''
   if (Array.isArray(v)) {
-    // Most Orca profiles store single-extruder values as a single-element array.
-    const first = v[0]
-    return coerceValue(first)
+    if (v.length === 0) return ''
+    if (v.length === 1) return coerceValue(v[0])
+    return v.map(item => (item && typeof item === 'object' ? JSON.stringify(item) : String(item ?? ''))).join(',')
   }
   const s = String(v)
   // Try boolean
@@ -50,16 +97,19 @@ function coerceValue(v: unknown): string | number | boolean {
   // Reject strings like "007", "00123" that are IDs, not numbers
   if (/^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(s)) {
     const n = Number(s)
-    if (!Number.isNaN(n)) return n
+    if (Number.isFinite(n)) return n
   }
   return s
 }
 
 function flattenPreset(obj: Record<string, any>): Record<string, string | number | boolean> {
+  if (!isPlainObject(obj)) {
+    throw new BadRequest('Preset must be a JSON object')
+  }
   const out: Record<string, string | number | boolean> = {}
-  for (const [k, v] of Object.entries(obj || {})) {
+  for (const [k, v] of Object.entries(obj)) {
     // Skip common metadata keys that are not slicer config parameters
-    if (k === 'name' || k === 'version' || k === 'force_update' || k === 'description') continue
+    if (PRESET_METADATA_KEYS.has(k)) continue
     // Many Orca JSONs store values as arrays. Flatten sensibly.
     if (Array.isArray(v)) {
       if (v.length === 0) continue
@@ -94,65 +144,125 @@ function tryRequireJsZip(): any {
   }
 }
 
+function resolveZipEntry(zip: any, refPath: string): any | null {
+  const norm = refPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\//, '')
+  if (!norm || norm.split('/').includes('..')) return null
+  const entry = zip.files[norm] || zip.files[`./${norm}`]
+  return entry && !entry.dir ? entry : null
+}
+
 async function loadJsonFromZipBuffer(
   buf: Uint8Array,
   kind: 'printer' | 'filament' | 'process'
-): Promise<any> {
+): Promise<Record<string, any>> {
   const JSZip = tryRequireJsZip()
-  if (JSZip) {
-    const MAX_DECOMPRESSED_SIZE = 50 * 1024 * 1024
-    const MAX_ENTRIES = 100
-
-    const zip = await JSZip.loadAsync(buf)
-    const jsonFiles = Object.values(zip.files).filter((f: any) => !f.dir && /\.json$/i.test(f.name))
-
-    if (jsonFiles.length > MAX_ENTRIES) {
-      throw new BadRequest('ZIP contains too many entries')
-    }
-    let firstObj: any | undefined
-    const desiredType = kind === 'printer' ? 'machine' : kind
-    const refKey =
-      kind === 'printer' ? 'printer_config' : kind === 'filament' ? 'filament_config' : 'process_config'
-    for (const f of jsonFiles as any[]) {
-      try {
-        const txt = await f.async('string')
-        if (txt.length > MAX_DECOMPRESSED_SIZE) {
-          throw new BadRequest('ZIP entry too large after decompression')
-        }
-        const obj = JSON.parse(txt)
-        if (!firstObj) firstObj = obj
-        // If this file is already the desired preset type, use it
-        if (obj && typeof obj === 'object' && String(obj.type || '').toLowerCase() === desiredType) {
-          return obj
-        }
-        // If this JSON looks like a bundle manifest, follow the referenced config path in the ZIP
-        const ref = obj && typeof obj === 'object' ? obj[refKey] : undefined
-        if (ref && typeof ref === 'string') {
-          const norm = ref.replace(/\\/g, '/').replace(/^\//, '')
-          const zf: any = (zip.files as any)[norm] || (zip.files as any)[`./${norm}`]
-          if (zf && !zf.dir) {
-            try {
-              const txt2 = await zf.async('string')
-              if (txt2.length > MAX_DECOMPRESSED_SIZE) {
-                throw new BadRequest('ZIP entry too large after decompression')
-              }
-              const obj2 = JSON.parse(txt2)
-              if (!firstObj) firstObj = obj2
-              if (obj2 && typeof obj2 === 'object' && String(obj2.type || '').toLowerCase() === desiredType) {
-                return obj2
-              }
-            } catch {}
-          }
-        }
-      } catch {}
-    }
-    if (firstObj) return firstObj
-    throw new BadRequest('Could not find a JSON preset inside the provided ZIP/.orca file.')
+  if (!JSZip) {
+    throw new BadRequest(
+      'ZIP parsing requires the jszip package in the runtime. Please ensure jszip is installed in the container (npm install jszip).'
+    )
   }
-  // JSZip not available: fail fast with clear guidance (we no longer call system unzip/7z)
-  throw new BadRequest(
-    'ZIP parsing requires the jszip package in the runtime. Please ensure jszip is installed in the container (npm install jszip).'
-  )
+
+  const MAX_DECOMPRESSED_SIZE = 50 * 1024 * 1024
+  const MAX_ENTRIES = 100
+
+  let zip: any
+  try {
+    zip = await JSZip.loadAsync(buf)
+  } catch {
+    throw new BadRequest('Invalid or corrupt ZIP/.orca archive')
+  }
+
+  const allFiles = Object.values(zip.files) as any[]
+  if (allFiles.length > MAX_ENTRIES) {
+    throw new BadRequest('ZIP contains too many entries')
+  }
+
+  const jsonFiles = allFiles.filter(f => !f.dir && /\.json$/i.test(f.name))
+  let totalBytes = 0
+
+  const readZipJson = async (entry: any): Promise<Record<string, any> | null> => {
+    const txt = await entry.async('string')
+    totalBytes += Buffer.byteLength(txt, 'utf8')
+    if (txt.length > MAX_DECOMPRESSED_SIZE || totalBytes > MAX_DECOMPRESSED_SIZE) {
+      throw new BadRequest('ZIP entry too large after decompression')
+    }
+    try {
+      const parsed = JSON.parse(txt)
+      return isPlainObject(parsed) ? parsed : null
+    } catch {
+      return null
+    }
+  }
+
+  const desiredType = kind === 'printer' ? 'machine' : kind
+  const refKey =
+    kind === 'printer' ? 'printer_config' : kind === 'filament' ? 'filament_config' : 'process_config'
+  const folderPrefix = kind === 'printer' ? 'printer/' : kind === 'filament' ? 'filament/' : 'process/'
+
+  // Check bundle_structure.json first when present
+  const manifestEntry = resolveZipEntry(zip, 'bundle_structure.json')
+  if (manifestEntry) {
+    const manifest = await readZipJson(manifestEntry)
+    if (manifest) {
+      const rawRef = manifest[refKey]
+      const refs = Array.isArray(rawRef) ? rawRef : typeof rawRef === 'string' ? [rawRef] : []
+      for (const ref of refs) {
+        if (typeof ref !== 'string') continue
+        const targetEntry = resolveZipEntry(zip, ref)
+        if (!targetEntry) continue
+        const targetObj = await readZipJson(targetEntry)
+        if (targetObj) return targetObj
+      }
+    }
+  }
+
+  let folderMatch: Record<string, any> | undefined
+  let firstObj: Record<string, any> | undefined
+
+  for (const f of jsonFiles) {
+    const normName = String(f.name || '').replace(/\\/g, '/').replace(/^\.\//, '')
+    if (normName.toLowerCase() === 'bundle_structure.json') continue
+
+    const obj = await readZipJson(f)
+    if (!obj) continue
+
+    if (!firstObj) firstObj = obj
+
+    if (String(obj.type || '').toLowerCase() === desiredType) {
+      return obj
+    }
+
+    if (!folderMatch && normName.toLowerCase().startsWith(folderPrefix)) {
+      folderMatch = obj
+    }
+
+    const rawRef = obj[refKey]
+    const refs = Array.isArray(rawRef) ? rawRef : typeof rawRef === 'string' ? [rawRef] : []
+    for (const ref of refs) {
+      if (typeof ref !== 'string') continue
+      const targetEntry = resolveZipEntry(zip, ref)
+      if (!targetEntry) continue
+      const obj2 = await readZipJson(targetEntry)
+      if (obj2) return obj2
+    }
+  }
+
+  if (folderMatch) return folderMatch
+  if (firstObj) return firstObj
+  throw new BadRequest('Could not find a JSON preset inside the provided ZIP/.orca file.')
+}
+
+function getAllowedExampleDirs(): string[] {
+  const candidates = [
+    path.resolve('.', 'example_files'),
+    path.resolve(__dirname, '../../../../example_files')
+  ]
+  const out: string[] = []
+  for (const c of candidates) {
+    const real = safeRealpath(c)
+    if (real && !out.includes(real)) out.push(real)
+  }
+  return out
 }
 
 // Try to resolve a filename against example_files folders so user can pass just a basename
@@ -160,40 +270,68 @@ function resolveExamplePresetPath(
   kind: 'printer' | 'filament' | 'process',
   name: string
 ): string | undefined {
-  try {
-    if (!name || typeof name !== 'string') return undefined
-    const baseDir = path.resolve(fssync.realpathSync('.'), 'example_files')
+  if (!name || typeof name !== 'string' || name.includes('\0')) return undefined
+  const safeName = path.basename(name)
+  if (!safeName || safeName === '.' || safeName === '..') return undefined
+  const hasExt = !!path.extname(safeName)
 
-    const candidates: string[] = []
-    const hasExt = !!path.extname(name)
+  for (const baseDir of getAllowedExampleDirs()) {
+    const subDir =
+      kind === 'filament'
+        ? path.join(baseDir, 'Filament presets')
+        : kind === 'printer'
+          ? path.join(baseDir, 'printer_profiles')
+          : null
+    if (!subDir) continue
 
-    if (kind === 'filament') {
-      const dir = path.join(baseDir, 'Filament presets')
-      candidates.push(path.join(dir, name))
-      if (!hasExt) candidates.push(path.join(dir, `${name}.json`))
-    } else if (kind === 'printer') {
-      const dir = path.join(baseDir, 'printer_profiles')
-      candidates.push(path.join(dir, name))
-      if (!hasExt) candidates.push(path.join(dir, `${name}.orca_printer`))
-    } else {
-      // process: no curated example folder for now
-      return undefined
+    const candidates = [path.join(subDir, safeName)]
+    if (!hasExt) {
+      candidates.push(path.join(subDir, kind === 'filament' ? `${safeName}.json` : `${safeName}.orca_printer`))
     }
 
     for (const p of candidates) {
-      try {
-        if (fssync.existsSync(p)) return p
-      } catch {}
+      const real = safeRealpath(p)
+      if (real && isInsideDir(real, baseDir)) {
+        try {
+          if (fssync.statSync(real).isFile()) return real
+        } catch {}
+      }
     }
-  } catch {}
+  }
   return undefined
+}
+
+async function readPresetFile(
+  filePath: string,
+  kind: 'printer' | 'filament' | 'process'
+): Promise<Record<string, any>> {
+  let stat: fssync.Stats
+  try {
+    stat = await fs.stat(filePath)
+  } catch {
+    throw new BadRequest('Preset file not found')
+  }
+  if (!stat.isFile()) {
+    throw new BadRequest('Preset path is not a regular file')
+  }
+
+  const ext = path.extname(filePath).toLowerCase()
+  if (ext === '.json') {
+    const content = await fs.readFile(filePath, 'utf8')
+    return parseJsonObject(content, 'Invalid JSON in preset file')
+  }
+  if (SUPPORTED_ARCHIVE_EXTS.has(ext)) {
+    const buf = await fs.readFile(filePath)
+    return loadJsonFromZipBuffer(buf, kind)
+  }
+  throw new BadRequest(`Unsupported file extension: ${ext}`)
 }
 
 async function loadPresetFromInputs(
   kind: 'printer' | 'filament' | 'process',
   raw: any,
   params?: any
-): Promise<any> {
+): Promise<Record<string, any>> {
   // 1) Multipart file support (koa-body)
   const anyParams: any = params ?? {}
   const filesContainer =
@@ -210,68 +348,64 @@ async function loadPresetFromInputs(
 
   if (fileObj) {
     const filePath = fileObj.filepath || fileObj.path || fileObj.tempFilePath
-    if (!filePath) throw new BadRequest('Invalid uploaded file')
-    const ext = path.extname(filePath).toLowerCase()
-    if (ext === '.json') {
-      const content = await fs.readFile(filePath, 'utf8')
-      return JSON.parse(content)
+    if (!filePath || typeof filePath !== 'string') throw new BadRequest('Invalid uploaded file')
+    try {
+      return await readPresetFile(filePath, kind)
+    } finally {
+      try {
+        await fs.unlink(filePath)
+      } catch {}
     }
-    if (
-      ext === '.zip' ||
-      ext === '.orca' ||
-      ext === '.orca_profile' ||
-      ext === '.orca_printer' ||
-      ext === '.orca_filament'
-    ) {
-      const buf = await fs.readFile(filePath)
-      return loadJsonFromZipBuffer(buf, kind)
-    }
-    throw new BadRequest(`Unsupported file extension: ${ext}`)
   }
 
   // 2) Raw already-parsed object
-  if (raw && typeof raw === 'object') return raw
+  if (raw !== undefined && raw !== null && typeof raw === 'object') {
+    if (Array.isArray(raw)) throw new BadRequest('Preset must be a JSON object')
+    return raw
+  }
 
   // 3) Raw string: path, JSON, or base64 ZIP
   if (typeof raw === 'string') {
-    // Accept direct filesystem path, or try to resolve inside example_files folders by basename
-    let candidatePath = raw
-    if (isFilePath(raw) && !fssync.existsSync(raw)) {
-      const maybe = resolveExamplePresetPath(kind, path.basename(raw))
-      if (maybe) candidatePath = maybe
-    }
+    if (raw.includes('\0')) throw new BadRequest('Invalid input')
 
-    if (isFilePath(candidatePath) && fssync.existsSync(candidatePath)) {
-      const resolved = path.resolve(candidatePath)
-      const baseDir = path.resolve(fssync.realpathSync('.'), 'example_files')
-      if (!resolved.startsWith(os.tmpdir()) && !resolved.startsWith(baseDir)) {
-        // Not in allowed directory - fall through to JSON parse / base64 detection
-      } else {
-        const ext = path.extname(candidatePath).toLowerCase()
-        if (ext === '.json') {
-          const content = await fs.readFile(candidatePath, 'utf8')
-          return JSON.parse(content)
-        }
-        if (
-          ext === '.zip' ||
-          ext === '.orca' ||
-          ext === '.orca_profile' ||
-          ext === '.orca_printer' ||
-          ext === '.orca_filament'
-        ) {
-          const buf = await fs.readFile(candidatePath)
-          return loadJsonFromZipBuffer(buf, kind)
+    if (isFilePath(raw)) {
+      let candidateReal = safeRealpath(path.resolve(raw))
+      if (!candidateReal && !raw.includes('/') && !raw.includes('\\')) {
+        candidateReal = resolveExamplePresetPath(kind, raw) || null
+      }
+
+      if (candidateReal) {
+        const allowedDirs: string[] = []
+        const tmpReal = safeRealpath(os.tmpdir())
+        if (tmpReal) allowedDirs.push(tmpReal)
+        allowedDirs.push(...getAllowedExampleDirs())
+
+        if (allowedDirs.some(dir => isInsideDir(candidateReal!, dir))) {
+          const ext = path.extname(candidateReal).toLowerCase()
+          if (ext === '.json' || SUPPORTED_ARCHIVE_EXTS.has(ext)) {
+            return readPresetFile(candidateReal, kind)
+          }
         }
       }
     }
 
     // Try JSON text
     try {
-      return JSON.parse(raw)
-    } catch {}
+      const parsed = JSON.parse(raw)
+      if (!isPlainObject(parsed)) {
+        throw new BadRequest('Preset must be a JSON object')
+      }
+      return parsed
+    } catch (err) {
+      if (err instanceof BadRequest) throw err
+    }
+
     // Base64 ZIP detection
     if (isLikelyBase64Zip(raw)) {
-      const buf = (globalThis as any).Buffer.from(raw.substring(0, 10000000), 'base64')
+      if (raw.length > MAX_BASE64_ZIP_CHARS) {
+        throw new BadRequest('Base64 ZIP payload exceeds maximum allowed size')
+      }
+      const buf = Buffer.from(raw, 'base64')
       return loadJsonFromZipBuffer(buf, kind)
     }
   }
@@ -303,10 +437,21 @@ export class ProfileConverterService<ServiceParams extends ProfileConverterParam
       return Promise.all(data.map(current => this.create(current, _params)))
     }
 
-    const { type, data: raw } = data as { type: 'printer' | 'filament' | 'process'; data?: any }
+    const { type, data: raw } = (data ?? {}) as { type?: 'printer' | 'filament' | 'process'; data?: any }
+    if (type !== 'printer' && type !== 'filament' && type !== 'process') {
+      throw new BadRequest('Invalid or missing profile type')
+    }
 
     // Load the right preset JSON from file/raw
-    const obj = await loadPresetFromInputs(type, raw, _params)
+    let obj = await loadPresetFromInputs(type, raw, _params)
+
+    if (typeof obj.inherits === 'string' && obj.inherits) {
+      const profileType: ProfileType = type === 'printer' ? 'machine' : type
+      const parent = resolveProfileConfig(this.options.app, obj.inherits, profileType)
+      if (parent && Object.keys(parent).length > 0) {
+        obj = { ...parent, ...obj }
+      }
+    }
 
     // Flatten to options record expected by slicer services
     const options = flattenPreset(obj)

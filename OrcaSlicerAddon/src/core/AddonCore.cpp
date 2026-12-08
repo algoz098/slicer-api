@@ -27,6 +27,7 @@
 // as duas compilacoes. Em vez disso, identificamos a excecao pelo what() + typeid().
 
 #include <limits>
+#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 
@@ -43,6 +44,7 @@
   #define ADDON_CLOSE  ::_close
   #define ADDON_DUP    ::_dup
   #define ADDON_DUP2   ::_dup2
+  #define ADDON_O_WRONLY _O_WRONLY
   #define ADDON_STDOUT_FD _fileno(stdout)
   #define ADDON_STDERR_FD _fileno(stderr)
   #define ADDON_DEVNULL "NUL"
@@ -52,6 +54,7 @@
   #define ADDON_CLOSE  ::close
   #define ADDON_DUP    ::dup
   #define ADDON_DUP2   ::dup2
+  #define ADDON_O_WRONLY O_WRONLY
   #define ADDON_STDOUT_FD STDOUT_FILENO
   #define ADDON_STDERR_FD STDERR_FILENO
   #define ADDON_DEVNULL "/dev/null"
@@ -143,7 +146,7 @@ void OrcaSlicerCli::AddonCore::setLoggingSilenced(bool silent) {
     if (silent == s_silenced) return;
 
     if (silent) {
-        s_devnull_fd = ADDON_OPEN(ADDON_DEVNULL, O_WRONLY);
+        s_devnull_fd = ADDON_OPEN(ADDON_DEVNULL, ADDON_O_WRONLY);
         if (s_devnull_fd < 0) return;
         try {
             if (!s_devnull_stream.is_open()) s_devnull_stream.open(ADDON_DEVNULL);
@@ -153,23 +156,39 @@ void OrcaSlicerCli::AddonCore::setLoggingSilenced(bool silent) {
         int saved_out = (s_saved_stdout < 0) ? ADDON_DUP(ADDON_STDOUT_FD) : s_saved_stdout;
         int saved_err = (s_saved_stderr < 0) ? ADDON_DUP(ADDON_STDERR_FD) : s_saved_stderr;
         if (saved_out < 0 || saved_err < 0) {
-            if (saved_out >= 0) ADDON_CLOSE(saved_out);
-            if (saved_err >= 0) ADDON_CLOSE(saved_err);
+            if (saved_out >= 0 && saved_out != s_saved_stdout) ADDON_CLOSE(saved_out);
+            if (saved_err >= 0 && saved_err != s_saved_stderr) ADDON_CLOSE(saved_err);
+            ADDON_CLOSE(s_devnull_fd);
+            s_devnull_fd = -1;
+            if (s_devnull_stream.is_open()) { try { s_devnull_stream.close(); } catch (...) {} }
             return;
         }
         s_saved_stdout = saved_out;
         s_saved_stderr = saved_err;
-        try { std::cout.rdbuf(s_devnull_stream.rdbuf()); } catch (...) {}
-        try { std::cerr.rdbuf(s_devnull_stream.rdbuf()); } catch (...) {}
+        try { std::cout.flush(); } catch (...) {}
+        try { std::cerr.flush(); } catch (...) {}
+        std::fflush(stdout);
+        std::fflush(stderr);
+        if (s_devnull_stream.is_open()) {
+            try { std::cout.rdbuf(s_devnull_stream.rdbuf()); } catch (...) {}
+            try { std::cerr.rdbuf(s_devnull_stream.rdbuf()); } catch (...) {}
+        }
         ADDON_DUP2(s_devnull_fd, ADDON_STDOUT_FD);
         ADDON_DUP2(s_devnull_fd, ADDON_STDERR_FD);
+        ADDON_CLOSE(s_devnull_fd);
+        s_devnull_fd = -1;
         s_silenced = true;
     } else {
+        try { std::cout.flush(); } catch (...) {}
+        try { std::cerr.flush(); } catch (...) {}
+        std::fflush(stdout);
+        std::fflush(stderr);
         if (s_orig_cout) { try { std::cout.rdbuf(s_orig_cout); } catch (...) {} }
         if (s_orig_cerr) { try { std::cerr.rdbuf(s_orig_cerr); } catch (...) {} }
         if (s_saved_stdout >= 0) { ADDON_DUP2(s_saved_stdout, ADDON_STDOUT_FD); ADDON_CLOSE(s_saved_stdout); s_saved_stdout = -1; }
         if (s_saved_stderr >= 0) { ADDON_DUP2(s_saved_stderr, ADDON_STDERR_FD); ADDON_CLOSE(s_saved_stderr); s_saved_stderr = -1; }
         if (s_devnull_fd >= 0) { ADDON_CLOSE(s_devnull_fd); s_devnull_fd = -1; }
+        if (s_devnull_stream.is_open()) { try { s_devnull_stream.close(); } catch (...) {} }
         s_silenced = false;
     }
 }
@@ -248,8 +267,13 @@ static std::vector<std::string> sanitize_config_types(Slic3r::DynamicPrintConfig
             std::unique_ptr<Slic3r::ConfigOption> new_opt(opt_def->create_default_option());
             if (new_opt) {
                 try {
-                    new_opt->deserialize(serialized, Slic3r::ForwardCompatibilitySubstitutionRule::Enable);
-                    cfg.set_key_value(key, new_opt.release()); // set_key_value takes ownership
+                    if (new_opt->deserialize(serialized, false)) {
+                        cfg.set_key_value(key, new_opt.release()); // set_key_value takes ownership
+                    } else {
+                        erased_keys.push_back(key);
+                        cfg.erase(key);
+                        LOG_DEBUG("sanitize_config_types: removed key '" + key + "' (conversion failed)");
+                    }
                 } catch (...) {
                     // new_opt still held by unique_ptr if deserialize threw; released otherwise
                     erased_keys.push_back(key);
@@ -328,6 +352,8 @@ public:
         int total_plates_count = 0;
         // Plate data loaded from 3MF (contains per-plate config)
         Slic3r::PlateDataPtrs plate_data_src;
+        // Keys explicitly overridden via custom_settings in the current slice() call
+        std::set<std::string> custom_override_keys;
 
 
 #endif
@@ -370,6 +396,7 @@ public:
         if (m_cleaned) return;
         m_cleaned = true;
 #if HAVE_LIBSLIC3R
+        Slic3r::release_PlateData_list(plate_data_src);
         OrcaSlicerCli::init::cleanup(print, model, config);
 #endif
     }
@@ -378,6 +405,10 @@ public:
 
     bool initializeSlic3r(const std::string& resources_path) {
         try {
+            m_cleaned = false;
+            last_error.clear();
+            loaded_vendors.clear();
+            OrcaSlicerCli::config::reset_vendor_cache();
             this->resources_path = resources_path;
 #if HAVE_LIBSLIC3R
             return OrcaSlicerCli::init::initialize_slic3r(resources_path, app_config, preset_bundle,
@@ -407,7 +438,8 @@ public:
         std::filesystem::path file_path(filename);
         LOG_DEBUG(std::string("loadModelFromFile: '") + filename + "' ext='" + file_path.extension().string() + "' plate_id=" + std::to_string(plate_id));
         std::string extension = file_path.extension().string();
-        std::transform(extension.begin(), extension.end(), extension.begin(), ::tolower);
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
         if (extension != ".3mf" && extension != ".stl" && extension != ".obj") {
             last_error = "Unsupported file format: " + extension;
@@ -422,7 +454,13 @@ public:
             project_cfg_after_3mf.clear();
             print_overrides_keys.clear();
             project_overrides_keys.clear();
-            plate_data_src.clear();
+            Slic3r::release_PlateData_list(plate_data_src);
+            has_project_embedded_presets = false;
+            project_printer_preset.clear();
+            project_print_preset.clear();
+            project_filament_preset.clear();
+            plate_printer_model_id.clear();
+            plate_nozzle_variant.clear();
             saved_filament_colours.clear();
             saved_change_filament_gcode.clear();
             total_plates_count = 0;
@@ -435,16 +473,10 @@ public:
                 if (!OrcaSlicerCli::model::load_stl(filename, *model, last_error)) {
                     return false;
                 }
-
-                detected_extruders = 0;
-                saved_filament_colours.clear();
-                saved_change_filament_gcode.clear();
-                plate_data_src.clear();
-                project_cfg_after_3mf.clear();
-                project_overrides_keys.clear();
-                print_cfg_overrides.clear();
-                print_overrides_keys.clear();
-                total_plates_count = 0;
+            } else if (extension == ".obj") {
+                if (!OrcaSlicerCli::model::load_obj(filename, *model, last_error)) {
+                    return false;
+                }
             } else if (extension == ".3mf") {
                 if (!OrcaSlicerCli::model::load_3mf_project(
                         filename,
@@ -603,13 +635,15 @@ public:
     void preparePrintConfig(Slic3r::DynamicPrintConfig& out_config) {
         if (!model) return;
 
-        // 1. Apply plate-specific overrides
-        if (!plate_data_src.empty() && plate_id > 0 && plate_id <= (int)plate_data_src.size()) {
-            const auto& pd = plate_data_src[plate_id - 1];
+        // 1. Apply plate-specific overrides (without clobbering explicit API overrides)
+        const int pd_idx = (plate_id > 0 ? plate_id - 1 : 0);
+        if (!plate_data_src.empty() && pd_idx < (int)plate_data_src.size()) {
+            const auto& pd = plate_data_src[static_cast<size_t>(pd_idx)];
             if (pd && !pd->config.empty()) {
-                LOG_DEBUG(std::string("Applying plate config overrides from plate ") + std::to_string(plate_id));
+                LOG_DEBUG(std::string("Applying plate config overrides from plate ") + std::to_string(pd_idx + 1));
                 auto plate_keys = pd->config.keys();
                 for (const auto& key : plate_keys) {
+                    if (custom_override_keys.count(key) > 0) continue;
                     try {
                         std::vector<std::string> single_key = {key};
                         out_config.apply_only(pd->config, single_key, true);
@@ -622,11 +656,17 @@ public:
         // This prevents crashes when arrays are larger than the number of defined extruders
         std::set<int> used_extruders;
         for (const auto* obj : model->objects) {
+            if (!obj) continue;
             for (const auto& volume : obj->volumes) {
-                used_extruders.insert(volume->extruder_id());
+                if (!volume) continue;
+                const int eid = volume->extruder_id();
+                if (eid > 0) used_extruders.insert(eid);
+                for (int veid : volume->get_extruders()) {
+                    if (veid > 0) used_extruders.insert(veid);
+                }
             }
         }
-        size_t max_enc = used_extruders.empty() ? size_t(1) : (static_cast<size_t>(*used_extruders.rbegin()) + 1);
+        size_t max_enc = used_extruders.empty() ? size_t(1) : static_cast<size_t>(*used_extruders.rbegin());
         // For painted models, volume->extruder_id() only reflects the base extruder (e.g. 1),
         // not the paint color slots (which can be up to detected_extruders).
         // Without this guard, a single-volume painted 4-color model gets max_enc=2 and
@@ -683,7 +723,7 @@ public:
         LOG_DEBUG("checkOutside: starting printable area validation");
 
         const auto &pc = print->config();
-        Slic3r::BuildVolume build_volume(pc.printable_area.values, pc.printable_height);
+        Slic3r::BuildVolume build_volume(pc.printable_area.values, pc.printable_height, {}, {});
         if (!build_volume.valid()) {
             LOG_DEBUG("checkOutside: build_volume invalid, skipping check");
             return false; // Cannot check
@@ -721,8 +761,8 @@ public:
         if (print->has_wipe_tower()) {
              const int plate_idx = std::max(0, print->get_plate_index());
              float wtx = 0.f, wty = 0.f;
-             try { wtx = pc.wipe_tower_x.get_at(plate_idx); } catch (...) {}
-             try { wty = pc.wipe_tower_y.get_at(plate_idx); } catch (...) {}
+             try { if (!pc.wipe_tower_x.values.empty()) wtx = pc.wipe_tower_x.get_at(plate_idx); } catch (...) {}
+             try { if (!pc.wipe_tower_y.values.empty()) wty = pc.wipe_tower_y.get_at(plate_idx); } catch (...) {}
              Slic3r::Vec3d pt(double(wtx), double(wty), 0.0);
              Slic3r::BoundingBoxf3 wtbb(pt, pt);
                  auto state = build_volume.volume_state_bbox(wtbb, true);
@@ -759,7 +799,10 @@ public:
             // Collect all instances
             std::vector<Slic3r::ModelInstance*> all_instances;
             for (auto* obj : model->objects) {
-                for (auto* inst : obj->instances) all_instances.push_back(inst);
+                if (!obj) continue;
+                for (auto* inst : obj->instances) {
+                    if (inst) all_instances.push_back(inst);
+                }
             }
             LOG_DEBUG(std::string("simpleReposition: collected instances=") + std::to_string(all_instances.size()));
             if (all_instances.empty()) return true;
@@ -787,7 +830,8 @@ public:
                       double cy = bed_center_y;
                       
                       Slic3r::Vec3d mesh_center = obj->instance_bounding_box(*inst).center();
-                      inst->set_offset(Slic3r::Vec3d(cx - mesh_center.x(), cy - mesh_center.y(), inst->get_offset().z()));
+                      Slic3r::Vec3d cur_off = inst->get_offset();
+                      inst->set_offset(Slic3r::Vec3d(cur_off.x() + (cx - mesh_center.x()), cur_off.y() + (cy - mesh_center.y()), cur_off.z()));
                       
                       current_x += w + spacing;
                  }
@@ -795,7 +839,8 @@ public:
                  // Stick them all in center (fallback)
                  for (auto* inst : all_instances) {
                      Slic3r::Vec3d mesh_center = inst->get_object()->instance_bounding_box(*inst).center();
-                     inst->set_offset(Slic3r::Vec3d(bed_center_x - mesh_center.x(), bed_center_y - mesh_center.y(), inst->get_offset().z()));
+                     Slic3r::Vec3d cur_off = inst->get_offset();
+                     inst->set_offset(Slic3r::Vec3d(cur_off.x() + (bed_center_x - mesh_center.x()), cur_off.y() + (bed_center_y - mesh_center.y()), cur_off.z()));
                  }
              }
              
@@ -873,6 +918,80 @@ public:
        error_msg = msg;
        LOG_WARNING("validateAndAutoRealign: objects remain outside printable area after validation/realign");
        return false;
+    }
+
+    void synchronizeFlushVolumesAndBedExclude(Slic3r::DynamicPrintConfig& fpc) {
+        auto* fil_colour = fpc.opt<Slic3r::ConfigOptionStrings>("filament_colour", false);
+        auto* flush_matrix = fpc.opt<Slic3r::ConfigOptionFloats>("flush_volumes_matrix", false);
+        auto* flush_vector = fpc.opt<Slic3r::ConfigOptionFloats>("flush_volumes_vector", false);
+        auto* flush_multiplier = fpc.opt<Slic3r::ConfigOptionFloats>("flush_multiplier", false);
+
+        if (flush_multiplier && flush_multiplier->values.empty()) {
+            flush_multiplier->values.push_back(1.0);
+        } else if (!flush_multiplier) {
+            fpc.set_key_value("flush_multiplier", new Slic3r::ConfigOptionFloats({1.0}));
+            flush_multiplier = fpc.opt<Slic3r::ConfigOptionFloats>("flush_multiplier", false);
+        }
+
+        size_t filament_count = (fil_colour && !fil_colour->values.empty()) ? fil_colour->values.size() : 1;
+        size_t heads_count = (flush_multiplier && !flush_multiplier->values.empty()) ? flush_multiplier->values.size() : 1;
+        size_t expected_matrix_size = filament_count * filament_count * heads_count;
+
+        LOG_DEBUG(std::string("[BEFORE EXPORT] Synchronizing flush_volumes_matrix - filament_count=") + std::to_string(filament_count) +
+                  ", heads_count=" + std::to_string(heads_count) +
+                  ", expected_matrix_size=" + std::to_string(expected_matrix_size));
+
+        if (flush_matrix) {
+            size_t current_size = flush_matrix->values.size();
+            if (current_size != expected_matrix_size) {
+                LOG_DEBUG(std::string("[BEFORE EXPORT] Resizing flush_volumes_matrix from ") + std::to_string(current_size) + " to " + std::to_string(expected_matrix_size));
+                std::vector<double> new_matrix(expected_matrix_size, 280.0);
+                for (size_t h = 0; h < heads_count; ++h) {
+                    for (size_t i = 0; i < filament_count; ++i) {
+                        size_t idx = h * (filament_count * filament_count) + i * filament_count + i;
+                        new_matrix[idx] = 0.0;
+                    }
+                }
+                flush_matrix->values = std::move(new_matrix);
+            }
+        } else {
+            LOG_DEBUG(std::string("[BEFORE EXPORT] Creating flush_volumes_matrix with size ") + std::to_string(expected_matrix_size));
+            std::vector<double> new_matrix(expected_matrix_size, 280.0);
+            for (size_t h = 0; h < heads_count; ++h) {
+                for (size_t i = 0; i < filament_count; ++i) {
+                    size_t idx = h * (filament_count * filament_count) + i * filament_count + i;
+                    new_matrix[idx] = 0.0;
+                }
+            }
+            fpc.set_key_value("flush_volumes_matrix", new Slic3r::ConfigOptionFloats(std::move(new_matrix)));
+        }
+
+        size_t expected_vector_size = 2 * filament_count;
+        if (flush_vector) {
+            size_t current_size = flush_vector->values.size();
+            if (current_size != expected_vector_size) {
+                LOG_DEBUG(std::string("[BEFORE EXPORT] Resizing flush_volumes_vector from ") + std::to_string(current_size) + " to " + std::to_string(expected_vector_size));
+                flush_vector->values.assign(expected_vector_size, 140.0);
+            }
+        } else {
+            LOG_DEBUG(std::string("[BEFORE EXPORT] Creating flush_volumes_vector with size ") + std::to_string(expected_vector_size));
+            fpc.set_key_value("flush_volumes_vector", new Slic3r::ConfigOptionFloats(std::vector<double>(expected_vector_size, 140.0)));
+        }
+
+        // FIX: Clear bed_exclude_area to prevent crash in OrcaSlicer GUI when opening the 3MF
+        // The default value of ["0x0"] is malformed (not a multiple of 4 points for rectangles)
+        // This causes a crash in Model::setPrintSpeedTable() when diff() returns an empty polygon list
+        auto* bed_exclude = fpc.opt<Slic3r::ConfigOptionPoints>("bed_exclude_area", false);
+        if (bed_exclude && !bed_exclude->values.empty()) {
+            if (bed_exclude->values.size() == 1 &&
+                bed_exclude->values[0].x() == 0.0 && bed_exclude->values[0].y() == 0.0) {
+                LOG_DEBUG("Clearing malformed bed_exclude_area (default [0x0]) to prevent OrcaSlicer crash");
+                bed_exclude->values.clear();
+            } else if (bed_exclude->values.size() % 4 != 0) {
+                LOG_DEBUG(std::string("Clearing malformed bed_exclude_area (size ") + std::to_string(bed_exclude->values.size()) + " is not a multiple of 4) to prevent OrcaSlicer crash");
+                bed_exclude->values.clear();
+            }
+        }
     }
 
     bool performSlicing(const std::string& output_file) {
@@ -974,7 +1093,10 @@ public:
                     // - Linux libstdc++: 32 (vtable 8 + string 24)
                     // - Windows MSVC: 28 (vtable 8 + string 20)
                     try {
-                        const size_t rtSize = sizeof(std::runtime_error);
+#if defined(_MSC_VER) && defined(_ITERATOR_DEBUG_LEVEL) && (_ITERATOR_DEBUG_LEVEL > 0)
+                        last_error = std::string("SlicingErrors (what='Errors', type=")
+                                   + typeid(e).name() + ")";
+#else
                         struct SlicingErrorAccess {
                             char    base[sizeof(std::runtime_error)];
                             size_t  objectId;
@@ -991,17 +1113,20 @@ public:
                             "SlicingErrorsAccess layout mismatch");
 
                         const auto& data = reinterpret_cast<const SlicingErrorsAccess&>(e);
-                        size_t count = static_cast<size_t>(data.end - data.begin);
+                        size_t count = (data.begin && data.end >= data.begin) ? static_cast<size_t>(data.end - data.begin) : 0;
                         std::string details;
-                        for (const auto* p = data.begin; p != data.end; ++p) {
-                            if (!details.empty()) details += " | ";
-                            const auto& errBase = reinterpret_cast<const std::runtime_error&>(*p);
-                            details += std::string(errBase.what())
-                                     + " (object " + std::to_string(p->objectId) + ")";
+                        if (data.begin && data.end >= data.begin && count <= 1024) {
+                            for (const auto* p = data.begin; p != data.end; ++p) {
+                                if (!details.empty()) details += " | ";
+                                const auto& errBase = reinterpret_cast<const std::runtime_error&>(*p);
+                                details += std::string(errBase.what())
+                                         + " (object " + std::to_string(p->objectId) + ")";
+                            }
                         }
                         last_error = details.empty()
                             ? std::string("SlicingErrors (") + std::to_string(count) + " errors, what='Errors', type=" + typeid(e).name() + ")"
                             : details;
+#endif
                     } catch (...) {
                         // Se o reinterpret_cast falhar (e.g. layout diferente),
                         // loga o que sabemos
@@ -1055,8 +1180,11 @@ public:
                     // print->objects() to reach the same ModelInstance* pointers.
                     int seq_order = 1;
                     for (const auto* print_object : print->objects()) {
+                        if (!print_object) continue;
                         for (const auto& print_instance : print_object->instances()) {
-                            const_cast<Slic3r::ModelInstance*>(print_instance.model_instance)->arrange_order = seq_order++;
+                            if (print_instance.model_instance) {
+                                const_cast<Slic3r::ModelInstance*>(print_instance.model_instance)->arrange_order = seq_order++;
+                            }
                         }
                     }
                     LOG_DEBUG(std::string("arrange_order initialized for ") + std::to_string(seq_order - 1) + " instance(s) via print->objects()");
@@ -1080,95 +1208,25 @@ public:
 
                 // Remove any existing files (target .3mf and temp .gcode)
                 std::error_code ec;
-                if (std::filesystem::exists(output_file, ec)) std::filesystem::remove(output_file);
-                if (std::filesystem::exists(tmp_gcode, ec))   std::filesystem::remove(tmp_gcode);
+                if (std::filesystem::exists(output_file, ec)) std::filesystem::remove(output_file, ec);
+                if (std::filesystem::exists(tmp_gcode, ec))   std::filesystem::remove(tmp_gcode, ec);
 
-
+                struct TempFileGuard {
+                    std::filesystem::path path;
+                    ~TempFileGuard() {
+                        std::error_code e;
+                        if (!path.empty() && std::filesystem::exists(path, e)) {
+                            std::filesystem::remove(path, e);
+                        }
+                    }
+                } tmp_gcode_guard{tmp_gcode};
 
                 // CRITICAL: Synchronize flush_volumes_matrix in full_print_config() BEFORE export
                 // This prevents the "Flush volumes matrix do not match to the correct size" error
                 LOG_DEBUG("[PRE-SYNC] About to synchronize flush_volumes in full_print_config()");
                 try {
                     auto& fpc = const_cast<Slic3r::DynamicPrintConfig&>(print->full_print_config());
-                    auto* fil_colour = fpc.opt<Slic3r::ConfigOptionStrings>("filament_colour", false);
-                    auto* flush_matrix = fpc.opt<Slic3r::ConfigOptionFloats>("flush_volumes_matrix", false);
-                    auto* flush_vector = fpc.opt<Slic3r::ConfigOptionFloats>("flush_volumes_vector", false);
-                    auto* flush_multiplier = fpc.opt<Slic3r::ConfigOptionFloats>("flush_multiplier", false);
-
-                    size_t filament_count = fil_colour ? fil_colour->values.size() : 1;
-                    size_t heads_count = flush_multiplier ? flush_multiplier->values.size() : 1;
-                    size_t expected_matrix_size = filament_count * filament_count * heads_count;
-
-                    LOG_DEBUG(std::string("[BEFORE EXPORT] Synchronizing flush_volumes_matrix - filament_count=") + std::to_string(filament_count) + 
-                              ", heads_count=" + std::to_string(heads_count) + 
-                              ", expected_matrix_size=" + std::to_string(expected_matrix_size));
-
-                    if (flush_matrix) {
-                        size_t current_size = flush_matrix->values.size();
-                        if (current_size != expected_matrix_size) {
-                            LOG_DEBUG(std::string("[BEFORE EXPORT] Resizing flush_volumes_matrix from ") + std::to_string(current_size) + " to " + std::to_string(expected_matrix_size));
-                            // Create a proper matrix: diagonal = 0 (same filament), off-diagonal = 280 (default purge)
-                            std::vector<double> new_matrix(expected_matrix_size, 280.0);
-                            for (size_t h = 0; h < heads_count; ++h) {
-                                for (size_t i = 0; i < filament_count; ++i) {
-                                    // Set diagonal elements to 0 (no purge needed for same filament)
-                                    size_t idx = h * (filament_count * filament_count) + i * filament_count + i;
-                                    new_matrix[idx] = 0.0;
-                                }
-                            }
-                            flush_matrix->values = new_matrix;
-                        }
-                    } else if (filament_count > 0) {
-                        // flush_matrix doesn't exist, create it
-                        LOG_DEBUG(std::string("[BEFORE EXPORT] Creating flush_volumes_matrix with size ") + std::to_string(expected_matrix_size));
-                        std::vector<double> new_matrix(expected_matrix_size, 280.0);
-                        for (size_t h = 0; h < heads_count; ++h) {
-                            for (size_t i = 0; i < filament_count; ++i) {
-                                size_t idx = h * (filament_count * filament_count) + i * filament_count + i;
-                                new_matrix[idx] = 0.0;
-                            }
-                        }
-                        fpc.set_key_value("flush_volumes_matrix", new Slic3r::ConfigOptionFloats(new_matrix));
-                    }
-
-                    // Also synchronize flush_volumes_vector (2 values per filament)
-                    size_t expected_vector_size = 2 * filament_count;
-                    if (flush_vector) {
-                        size_t current_size = flush_vector->values.size();
-                        if (current_size != expected_vector_size) {
-                            LOG_DEBUG(std::string("[BEFORE EXPORT] Resizing flush_volumes_vector from ") + std::to_string(current_size) + " to " + std::to_string(expected_vector_size));
-                            std::vector<double> new_vector(expected_vector_size, 140.0);
-                            flush_vector->values = new_vector;
-                        }
-                    } else if (filament_count > 0) {
-                        LOG_DEBUG(std::string("[BEFORE EXPORT] Creating flush_volumes_vector with size ") + std::to_string(expected_vector_size));
-                        std::vector<double> new_vector(expected_vector_size, 140.0);
-                        fpc.set_key_value("flush_volumes_vector", new Slic3r::ConfigOptionFloats(new_vector));
-                    }
-
-                    // Ensure flush_multiplier has correct size
-                    if (flush_multiplier && flush_multiplier->values.empty()) {
-                        flush_multiplier->values.push_back(1.0);
-                    } else if (!flush_multiplier) {
-                        fpc.set_key_value("flush_multiplier", new Slic3r::ConfigOptionFloats({1.0}));
-                    }
-
-                    // FIX: Clear bed_exclude_area to prevent crash in OrcaSlicer GUI when opening the 3MF
-                    // The default value of ["0x0"] is malformed (not a multiple of 4 points for rectangles)
-                    // This causes a crash in Model::setPrintSpeedTable() when diff() returns an empty polygon list
-                    auto* bed_exclude = fpc.opt<Slic3r::ConfigOptionPoints>("bed_exclude_area", false);
-                    if (bed_exclude && !bed_exclude->values.empty()) {
-                        // Only clear if it's the default malformed value (single point at 0,0)
-                        if (bed_exclude->values.size() == 1 &&
-                            bed_exclude->values[0].x() == 0.0 && bed_exclude->values[0].y() == 0.0) {
-                            LOG_DEBUG("Clearing malformed bed_exclude_area (default [0x0]) to prevent OrcaSlicer crash");
-                            bed_exclude->values.clear();
-                        } else if (bed_exclude->values.size() % 4 != 0) {
-                            // If not a multiple of 4 points, clear it (malformed)
-                            LOG_DEBUG(std::string("Clearing malformed bed_exclude_area (size ") + std::to_string(bed_exclude->values.size()) + " is not a multiple of 4) to prevent OrcaSlicer crash");
-                            bed_exclude->values.clear();
-                        }
-                    }
+                    synchronizeFlushVolumesAndBedExclude(fpc);
                 } catch (const std::exception& e) {
                     LOG_WARNING(std::string("Failed to synchronize flush_volumes_matrix: ") + e.what());
                 }
@@ -1247,7 +1305,9 @@ public:
                     const auto* obj = model->objects[obj_idx];
                     if (obj) {
                         for (size_t inst_idx = 0; inst_idx < obj->instances.size(); ++inst_idx) {
-                            plate.objects_and_instances.emplace_back(static_cast<int>(obj_idx), static_cast<int>(inst_idx));
+                            if (obj->instances[inst_idx]) {
+                                plate.objects_and_instances.emplace_back(static_cast<int>(obj_idx), static_cast<int>(inst_idx));
+                            }
                         }
                     }
                 }
@@ -1288,8 +1348,9 @@ public:
                     if (config) {
                         try {
                             if (!print_overrides_keys.empty()) {
-                                // 1) Copy values into main config (DynamicPrintConfig)
+                                // 1) Copy values into main config (DynamicPrintConfig) without clobbering explicit custom_settings overrides
                                 for (const auto &key : print_overrides_keys) {
+                                    if (custom_override_keys.count(key) > 0) continue;
                                     if (const Slic3r::ConfigOption* opt = print_cfg_overrides.optptr(key)) {
                                         config->set_key_value(key, opt->clone());
                                     }
@@ -1343,20 +1404,22 @@ public:
                     }
 
                     for (auto &fi : plate.slice_filaments_info) {
-                        const size_t e = static_cast<size_t>(fi.id);
+                        if (fi.id >= 0) {
+                            const size_t e = static_cast<size_t>(fi.id);
 
-                        // Safe access with bounds checking
-                        if (filament_types && e < filament_types->values.size()) {
-                            const std::string &t = filament_types->values[e];
-                            if (!t.empty()) fi.type = t;
-                        }
-                        if (filament_colours && e < filament_colours->values.size()) {
-                            const std::string &c = filament_colours->values[e];
-                            if (!c.empty()) fi.color = c;
-                        }
-                        if (filament_ids_opt && e < filament_ids_opt->values.size()) {
-                            const std::string &fid = filament_ids_opt->values[e];
-                            if (!fid.empty()) fi.filament_id = fid;
+                            // Safe access with bounds checking
+                            if (filament_types && e < filament_types->values.size()) {
+                                const std::string &t = filament_types->values[e];
+                                if (!t.empty()) fi.type = t;
+                            }
+                            if (filament_colours && e < filament_colours->values.size()) {
+                                const std::string &c = filament_colours->values[e];
+                                if (!c.empty()) fi.color = c;
+                            }
+                            if (filament_ids_opt && e < filament_ids_opt->values.size()) {
+                                const std::string &fid = filament_ids_opt->values[e];
+                                if (!fid.empty()) fi.filament_id = fid;
+                            }
                         }
                         total_g += static_cast<double>(fi.used_g);
                     }
@@ -1368,8 +1431,10 @@ public:
                 // Fill printer/nozzle metadata (fallback to hints parsed from project if available)
                 try {
                     std::string nozzle_str;
-                    if (auto *nozz = dynamic_cast<const Slic3r::ConfigOptionFloats*>(config->option("nozzle_diameter", false)))
-                        nozzle_str = nozz->serialize();
+                    if (config) {
+                        if (auto *nozz = dynamic_cast<const Slic3r::ConfigOptionFloats*>(config->option("nozzle_diameter", false)))
+                            nozzle_str = nozz->serialize();
+                    }
                     plate.nozzle_diameters = !nozzle_str.empty() ? nozzle_str : plate_nozzle_variant;
                 } catch (...) {}
                 try {
@@ -1577,8 +1642,9 @@ public:
                 }
 
                 // Generate headless thumbnail from G-code (plate view)
+                std::unique_ptr<Slic3r::ThumbnailData> owned_thumbnail;
                 try {
-                    auto hex_rgba = [](const std::string &hex){ std::array<unsigned char,4> c{200,200,200,255}; if(hex.size()>=7 && hex[0]=='#'){ auto h=[&](char ch){ if(ch>='0'&&ch<='9')return ch-'0'; ch=(char)std::tolower(ch); if(ch>='a'&&ch<='f')return 10+ch-'a'; return 0;}; c[0]=(unsigned char)(h(hex[1])<<4|h(hex[2])); c[1]=(unsigned char)(h(hex[3])<<4|h(hex[4])); c[2]=(unsigned char)(h(hex[5])<<4|h(hex[6])); } return c; };
+                    auto hex_rgba = [](const std::string &hex){ std::array<unsigned char,4> c{200,200,200,255}; if(hex.size()>=7 && hex[0]=='#'){ auto h=[&](char ch){ if(ch>='0'&&ch<='9')return ch-'0'; ch=(char)std::tolower((unsigned char)ch); if(ch>='a'&&ch<='f')return 10+ch-'a'; return 0;}; c[0]=(unsigned char)(h(hex[1])<<4|h(hex[2])); c[1]=(unsigned char)(h(hex[3])<<4|h(hex[4])); c[2]=(unsigned char)(h(hex[5])<<4|h(hex[6])); } return c; };
                     // Build color map per extruder id
                     std::map<int,std::array<unsigned char,4>> id2color; for(const auto &fi: plate.slice_filaments_info){ id2color[fi.id]=hex_rgba(fi.color); }
                     // Parse G-code quickly
@@ -1587,12 +1653,14 @@ public:
                         double minx=1e9,miny=1e9,maxx=-1e9,maxy=-1e9; int tool=plate.slice_filaments_info.empty()?0:plate.slice_filaments_info.front().id;
                         struct Seg{double x1,y1,x2,y2; int t;}; std::vector<Seg> segs; segs.reserve(20000);
                         std::string line; while(std::getline(ifs,line)){
-                            if(line.empty()) continue; char c0=line[0]; if(c0==';'||c0=='(') continue; // comments
+                            auto cpos = line.find_first_of(";(");
+                            if (cpos != std::string::npos) line.resize(cpos);
+                            if(line.empty()) continue;
                             if(line.rfind("M83",0)==0) { abs_e=false; continue; }
                             if(line.rfind("M82",0)==0) { abs_e=true;  continue; }
-                            if(line.rfind("T",0)==0 && line.size()>=2){ try{ tool=std::stoi(line.substr(1)); }catch(...){} }
-                            if(!(line.rfind("G0",0)==0 || line.rfind("G1",0)==0)) continue;
-                            auto findv=[&](char k,double &v){ auto p=line.find(k); if(p!=std::string::npos){ size_t q=p+1; char* end=nullptr; v=strtod(line.c_str()+q,&end); return true;} return false; };
+                            if(line.rfind("T",0)==0 && line.size()>=2 && std::isdigit((unsigned char)line[1])){ try{ tool=std::stoi(line.substr(1)); }catch(...){} }
+                            if(!((line.rfind("G0",0)==0 || line.rfind("G1",0)==0) && (line.size()==2 || line[2]==' ' || line[2]=='\t'))) continue;
+                            auto findv=[&](char k,double &v){ auto p=line.find(k); if(p!=std::string::npos){ size_t q=p+1; char* end=nullptr; double parsed=strtod(line.c_str()+q,&end); if(end!=line.c_str()+q){ v=parsed; return true; } } return false; };
                             double nx=x, ny=y, nz=z, ne=e; bool hasx=findv('X',nx), hasy=findv('Y',ny), hasz=findv('Z',nz), hase=findv('E',ne);
                             double de = abs_e? (ne - e) : ne; bool extrude = hase && de > 0.0005; // tiny threshold
                             if((hasx||hasy)){
@@ -1616,15 +1684,8 @@ public:
                             for(const auto &sg: segs){ auto p0=to_px(sg.x1, sg.y1); auto p1=to_px(sg.x2, sg.y2); auto it=id2color.find(sg.t); auto col = (it!=id2color.end()? it->second : std::array<unsigned char,4>{255,255,255,255}); draw_line(p0.first,p0.second,p1.first,p1.second,col);}
                             // SIMPLIFIED: Add only the real thumbnail without empty placeholders
                             sp.thumbnail_data.clear();
-                            {
-                                auto *raw_tn = tn.release();
-                                try {
-                                    sp.thumbnail_data.push_back(raw_tn);
-                                } catch (...) {
-                                    delete raw_tn;
-                                    throw;
-                                }
-                            }
+                            owned_thumbnail = std::move(tn);
+                            sp.thumbnail_data.push_back(owned_thumbnail.get());
                         }
                     }
                 } catch (...) {
@@ -1638,6 +1699,7 @@ public:
 
                 // Provide plate bbox/json data (ids, colors, nozzle), used by AMS UI and previews
 #if 1
+                std::unique_ptr<Slic3r::PlateBBoxData> owned_bbox_data;
                 try {
                     auto bbox_data = std::make_unique<Slic3r::PlateBBoxData>();
 
@@ -1655,7 +1717,7 @@ public:
                             if (!all_bb_init) { all_bb = bb; all_bb_init = true; } else { all_bb.merge(bb); }
                             Slic3r::BBoxData jbx;
                             jbx.id = static_cast<int>(oi);
-                            jbx.layer_height = (float)(config->has("layer_height") ? config->opt_float("layer_height") : 0.2f);
+                            jbx.layer_height = (float)(config && config->has("layer_height") ? config->opt_float("layer_height") : 0.2f);
                             jbx.name = obj->name;
                             // min.xy, max.xy in mm
                             jbx.bbox = { (coordf_t)bb.min.x(), (coordf_t)bb.min.y(), (coordf_t)bb.max.x(), (coordf_t)bb.max.y() };
@@ -1677,8 +1739,12 @@ public:
                     bbox_data->filament_colors = std::move(used_colors);
                     // nozzle diameter
                     try {
-                        if (auto *nozz = dynamic_cast<const Slic3r::ConfigOptionFloats*>(config->option("nozzle_diameter", false)))
-                            bbox_data->nozzle_diameter = (float)(nozz->get_at(0));
+                        if (config) {
+                            if (auto *nozz = dynamic_cast<const Slic3r::ConfigOptionFloats*>(config->option("nozzle_diameter", false))) {
+                                if (!nozz->values.empty())
+                                    bbox_data->nozzle_diameter = (float)(nozz->get_at(0));
+                            }
+                        }
                     } catch (...) {}
                     // first extruder index
                     bbox_data->first_extruder = !plate.slice_filaments_info.empty() ? plate.slice_filaments_info.front().id : 0;
@@ -1688,15 +1754,8 @@ public:
                     bbox_data->version = 2;
 
                     if (!bbox_data->bbox_objs.empty()) {
-                        {
-                            auto *raw_bbox = bbox_data.release();
-                            try {
-                                sp.id_bboxes.push_back(raw_bbox);
-                            } catch (...) {
-                                delete raw_bbox;
-                                throw;
-                            }
-                        }
+                        owned_bbox_data = std::move(bbox_data);
+                        sp.id_bboxes.push_back(owned_bbox_data.get());
                     }
                 } catch (...) {
                     // best-effort bbox generation
@@ -1719,6 +1778,8 @@ public:
                     if (!is_valid_3mf_zip(output_file, &zip_reason)) {
                         last_error = std::string("3MF packaging produced invalid ZIP: ") + zip_reason;
                         ok3mf = false;
+                        std::error_code rm_ec;
+                        std::filesystem::remove(output_file, rm_ec);
                     }
                 }
 
@@ -1750,85 +1811,7 @@ public:
                 // This prevents the "Flush volumes matrix do not match to the correct size" error
                 try {
                     auto& fpc = const_cast<Slic3r::DynamicPrintConfig&>(print->full_print_config());
-                    auto* fil_colour = fpc.opt<Slic3r::ConfigOptionStrings>("filament_colour", false);
-                    auto* flush_matrix = fpc.opt<Slic3r::ConfigOptionFloats>("flush_volumes_matrix", false);
-                    auto* flush_vector = fpc.opt<Slic3r::ConfigOptionFloats>("flush_volumes_vector", false);
-                    auto* flush_multiplier = fpc.opt<Slic3r::ConfigOptionFloats>("flush_multiplier", false);
-
-                    size_t filament_count = fil_colour ? fil_colour->values.size() : 1;
-                    size_t heads_count = flush_multiplier ? flush_multiplier->values.size() : 1;
-                    size_t expected_matrix_size = filament_count * filament_count * heads_count;
-
-                    LOG_DEBUG(std::string("[BEFORE GCODE EXPORT] Synchronizing flush_volumes_matrix: filament_count=") + std::to_string(filament_count) +
-                              ", heads_count=" + std::to_string(heads_count) +
-                              ", expected_matrix_size=" + std::to_string(expected_matrix_size));
-
-                    if (flush_matrix) {
-                        size_t current_size = flush_matrix->values.size();
-                        if (current_size != expected_matrix_size) {
-                            LOG_DEBUG(std::string("[BEFORE GCODE EXPORT] Resizing flush_volumes_matrix from ") + std::to_string(current_size) + " to " + std::to_string(expected_matrix_size));
-                            // Create a proper matrix: diagonal = 0 (same filament), off-diagonal = 280 (default purge)
-                            std::vector<double> new_matrix(expected_matrix_size, 280.0);
-                            for (size_t h = 0; h < heads_count; ++h) {
-                                for (size_t i = 0; i < filament_count; ++i) {
-                                    // Set diagonal elements to 0 (no purge needed for same filament)
-                                    size_t idx = h * (filament_count * filament_count) + i * filament_count + i;
-                                    new_matrix[idx] = 0.0;
-                                }
-                            }
-                            flush_matrix->values = new_matrix;
-                        }
-                    } else if (filament_count > 0) {
-                        // flush_matrix doesn't exist, create it
-                        LOG_DEBUG(std::string("[BEFORE GCODE EXPORT] Creating flush_volumes_matrix with size ") + std::to_string(expected_matrix_size));
-                        std::vector<double> new_matrix(expected_matrix_size, 280.0);
-                        for (size_t h = 0; h < heads_count; ++h) {
-                            for (size_t i = 0; i < filament_count; ++i) {
-                                size_t idx = h * (filament_count * filament_count) + i * filament_count + i;
-                                new_matrix[idx] = 0.0;
-                            }
-                        }
-                        fpc.set_key_value("flush_volumes_matrix", new Slic3r::ConfigOptionFloats(new_matrix));
-                    }
-
-                    // Also synchronize flush_volumes_vector (2 values per filament)
-                    size_t expected_vector_size = 2 * filament_count;
-                    if (flush_vector) {
-                        size_t current_size = flush_vector->values.size();
-                        if (current_size != expected_vector_size) {
-                            LOG_DEBUG(std::string("[BEFORE GCODE EXPORT] Resizing flush_volumes_vector from ") + std::to_string(current_size) + " to " + std::to_string(expected_vector_size));
-                            std::vector<double> new_vector(expected_vector_size, 140.0);
-                            flush_vector->values = new_vector;
-                        }
-                    } else if (filament_count > 0) {
-                        LOG_DEBUG(std::string("[BEFORE GCODE EXPORT] Creating flush_volumes_vector with size ") + std::to_string(expected_vector_size));
-                        std::vector<double> new_vector(expected_vector_size, 140.0);
-                        fpc.set_key_value("flush_volumes_vector", new Slic3r::ConfigOptionFloats(new_vector));
-                    }
-
-                    // Ensure flush_multiplier has correct size
-                    if (flush_multiplier && flush_multiplier->values.empty()) {
-                        flush_multiplier->values.push_back(1.0);
-                    } else if (!flush_multiplier) {
-                        fpc.set_key_value("flush_multiplier", new Slic3r::ConfigOptionFloats({1.0}));
-                    }
-
-                    // FIX: Clear bed_exclude_area to prevent crash in OrcaSlicer GUI when opening the 3MF
-                    // The default value of ["0x0"] is malformed (not a multiple of 4 points for rectangles)
-                    // This causes a crash in Model::setPrintSpeedTable() when diff() returns an empty polygon list
-                    auto* bed_exclude = fpc.opt<Slic3r::ConfigOptionPoints>("bed_exclude_area", false);
-                    if (bed_exclude && !bed_exclude->values.empty()) {
-                        // Only clear if it's the default malformed value (single point at 0,0)
-                        if (bed_exclude->values.size() == 1 &&
-                            bed_exclude->values[0].x() == 0.0 && bed_exclude->values[0].y() == 0.0) {
-                            LOG_DEBUG("Clearing malformed bed_exclude_area (default [0x0]) to prevent OrcaSlicer crash");
-                            bed_exclude->values.clear();
-                        } else if (bed_exclude->values.size() % 4 != 0) {
-                            // If not a multiple of 4 points, clear it (malformed)
-                            LOG_DEBUG(std::string("Clearing malformed bed_exclude_area (size ") + std::to_string(bed_exclude->values.size()) + " is not a multiple of 4) to prevent OrcaSlicer crash");
-                            bed_exclude->values.clear();
-                        }
-                    }
+                    synchronizeFlushVolumesAndBedExclude(fpc);
                 } catch (const std::exception& e) {
                     LOG_WARNING(std::string("Failed to synchronize flush_volumes_matrix: ") + e.what());
                 }
@@ -1940,10 +1923,15 @@ public:
             info.object_count = model->objects.size();
             info.volume = 0.0;
             info.triangle_count = 0;
+            if (!model->objects.empty() && model->objects[0]) {
+                info.filename = model->objects[0]->input_file;
+            }
 
             // Calculate total volume and triangle count
             for (const auto* obj : model->objects) {
+                if (!obj) continue;
                 for (const auto* volume : obj->volumes) {
+                    if (!volume) continue;
                     if (volume->mesh().its.vertices.size() > 0) {
                         // Cast away const to call volume() method
                         auto& non_const_mesh = const_cast<Slic3r::TriangleMesh&>(volume->mesh());
@@ -1954,12 +1942,20 @@ public:
             }
 
             // Get bounding box
-            if (!model->objects.empty()) {
-                auto bbox = model->objects[0]->raw_bounding_box();
-                for (size_t i = 1; i < model->objects.size(); ++i) {
-                    bbox.merge(model->objects[i]->raw_bounding_box());
+            Slic3r::BoundingBoxf3 bbox;
+            bool bbox_init = false;
+            for (const auto* obj : model->objects) {
+                if (!obj) continue;
+                const auto obb = obj->raw_bounding_box();
+                if (!obb.defined) continue;
+                if (!bbox_init) {
+                    bbox = obb;
+                    bbox_init = true;
+                } else {
+                    bbox.merge(obb);
                 }
-
+            }
+            if (bbox_init) {
                 auto size = bbox.size();
                 info.bounding_box = "(" + std::to_string(size.x()) + " x " +
                                    std::to_string(size.y()) + " x " +
@@ -2013,6 +2009,8 @@ void AddonCore::shutdown() {
             m_impl->preset_bundle.reset(false /* delete_files */);
             // Reset app config to default state
             m_impl->app_config.reset();
+            m_impl->loaded_vendors.clear();
+            OrcaSlicerCli::config::reset_vendor_cache();
         } catch (...) {
             // Best effort cleanup
         }
@@ -2084,8 +2082,15 @@ AddonCore::OperationResult AddonCore::slice(const SlicingParams& params) {
               "' plate_index=" + std::to_string(params.plate_index));
 
 #if HAVE_LIBSLIC3R
+    m_impl->last_error.clear();
+    m_impl->last_estimated_time_sec = -1.0;
+    m_impl->last_filament_used_grams = -1.0;
+    m_impl->custom_override_keys.clear();
+
     try {
-        // Reset preset selections to defaults before each slice
+        // Reset preset selections and drop any project-embedded presets from previous 3MF slices
+        m_impl->preset_bundle.reset_project_embedded_presets();
+        m_impl->preset_bundle.project_config.clear();
         m_impl->preset_bundle.printers.select_preset(0);
         m_impl->preset_bundle.prints.select_preset(0);
         m_impl->preset_bundle.filaments.select_preset(0);
@@ -2102,7 +2107,7 @@ AddonCore::OperationResult AddonCore::slice(const SlicingParams& params) {
         m_impl->project_cfg_after_3mf.clear();
         m_impl->print_overrides_keys.clear();
         m_impl->project_overrides_keys.clear();
-        m_impl->plate_data_src.clear();
+        Slic3r::release_PlateData_list(m_impl->plate_data_src);
         m_impl->saved_filament_colours.clear();
         m_impl->saved_change_filament_gcode.clear();
         m_impl->total_plates_count = 0;
@@ -2113,6 +2118,7 @@ AddonCore::OperationResult AddonCore::slice(const SlicingParams& params) {
     }
 
     try {
+        m_impl->config->clear();
         m_impl->config->apply(Slic3r::FullPrintConfig::defaults(), true);
         m_impl->config->erase("different_settings_to_system");
         m_impl->config->erase("printer_settings_id");
@@ -2179,13 +2185,14 @@ AddonCore::OperationResult AddonCore::slice(const SlicingParams& params) {
     // Priority: fallback < profile_settings < 3MF < custom_settings (options).
     if (!params.profile_settings.empty()) {
         LOG_DEBUG(std::string("Applying profile_settings (") + std::to_string(params.profile_settings.size()) + " keys) as on-the-fly profile baseline");
-        for (const auto& kv : params.profile_settings) {
-            try {
-                setConfigOption(kv.first, kv.second);
-            } catch (const std::exception& e) {
-                LOG_DEBUG(std::string("profile_settings: skipping '") + kv.first + "': " + e.what());
-            }
-        }
+        std::vector<std::string> profile_used_keys;
+        std::vector<std::string> profile_ignored_keys;
+        OrcaSlicerCli::slice::apply_custom_settings(
+            m_impl->config.get(),
+            params.profile_settings,
+            [&](const std::string& k, const std::string& v){ return setConfigOption(k, v); },
+            profile_used_keys,
+            profile_ignored_keys);
     }
 #endif
 
@@ -2221,6 +2228,9 @@ AddonCore::OperationResult AddonCore::slice(const SlicingParams& params) {
             [&](const std::string& k, const std::string& v){ return setConfigOption(k, v); },
             __used_override_keys,
             __ignored_override_keys);
+        for (const auto& k : __used_override_keys) {
+            m_impl->custom_override_keys.insert(k);
+        }
     }
 
 
@@ -2443,9 +2453,11 @@ AddonCore::OperationResult AddonCore::setConfigOption(const std::string& key, co
             return OperationResult(false, "No active configuration to modify");
         }
         // Validate that key exists in current DynamicPrintConfig (reject unknown keys explicitly)
-        if (m_impl->config->optptr(key.c_str()) == nullptr) {
+        const Slic3r::ConfigOption* prev_opt_ptr = m_impl->config->optptr(key.c_str());
+        if (prev_opt_ptr == nullptr) {
             return OperationResult(false, std::string("Unknown config key: ") + key);
         }
+        std::unique_ptr<Slic3r::ConfigOption> prev_opt(prev_opt_ptr->clone());
 
         // CRITICAL FIX: ConfigOptionPoints::deserialize() expects comma-separated points (e.g., "0x0,180x0,180x180,0x180")
         // but the frontend may send semicolon-separated points (e.g., "0x0;180x0;180x180;0x180")
@@ -2470,6 +2482,9 @@ AddonCore::OperationResult AddonCore::setConfigOption(const std::string& key, co
             {"machine_max_acceleration_extruding", {1.0, 50000.0}},
             {"machine_max_acceleration_retracting", {1.0, 50000.0}},
             {"default_acceleration", {1.0, 50000.0}},
+            {"machine_max_speed_x", {1.0, 1000.0}},
+            {"machine_max_speed_y", {1.0, 1000.0}},
+            {"machine_max_speed_z", {1.0, 1000.0}},
             {"machine_max_feedrate_x", {1.0, 1000.0}},
             {"machine_max_feedrate_y", {1.0, 1000.0}},
             {"machine_max_feedrate_z", {1.0, 1000.0}},
@@ -2481,9 +2496,22 @@ AddonCore::OperationResult AddonCore::setConfigOption(const std::string& key, co
 
         auto bounds_it = SAFETY_BOUNDS.find(key);
         if (bounds_it != SAFETY_BOUNDS.end()) {
-            auto* opt = m_impl->config->option<Slic3r::ConfigOptionFloat>(key);
-            if (opt && (opt->value < bounds_it->second.first || opt->value > bounds_it->second.second)) {
-                m_impl->config->erase(key);
+            bool out_of_bounds = false;
+            if (auto* vec_opt = m_impl->config->opt<Slic3r::ConfigOptionVector<double>>(key, false)) {
+                for (double v : vec_opt->values) {
+                    if (std::isnan(v)) continue;
+                    if (!std::isfinite(v) || v < bounds_it->second.first || v > bounds_it->second.second) {
+                        out_of_bounds = true;
+                        break;
+                    }
+                }
+            } else if (auto* flt_opt = m_impl->config->opt<Slic3r::ConfigOptionFloat>(key, false)) {
+                if (!std::isfinite(flt_opt->value) || flt_opt->value < bounds_it->second.first || flt_opt->value > bounds_it->second.second) {
+                    out_of_bounds = true;
+                }
+            }
+            if (out_of_bounds) {
+                m_impl->config->set_key_value(key, prev_opt.release());
                 return OperationResult(false, "Value out of safety bounds for " + key);
             }
         }
@@ -2546,7 +2574,8 @@ AddonCore::ModelInfo AddonCore::validateModel(const std::string& filename) const
         // Basic file validation
         std::filesystem::path file_path(filename);
         std::string extension = file_path.extension().string();
-        std::transform(extension.begin(), extension.end(), extension.begin(), ::tolower);
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
         if (extension != ".3mf" && extension != ".stl" && extension != ".obj") {
             info.is_valid = false;

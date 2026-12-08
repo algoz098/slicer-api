@@ -52,6 +52,8 @@ RUN if [ "${USE_PREBUILT_DEPS}" = "true" ]; then \
         m4 \
         build-essential \
         ccache \
+        clang \
+        lld \
         cmake \
         eglexternalplatform-dev \
         extra-cmake-modules \
@@ -62,7 +64,9 @@ RUN if [ "${USE_PREBUILT_DEPS}" = "true" ]; then \
         xz-utils \
         libcurl4-openssl-dev \
         libdbus-1-dev \
+        libgl-dev \
         libglew-dev \
+        gstreamer1.0-gtk3 \
         libgstreamerd-3-dev \
         libgtk-3-dev \
         libmspack-dev \
@@ -71,20 +75,23 @@ RUN if [ "${USE_PREBUILT_DEPS}" = "true" ]; then \
         libssl-dev \
         libtool \
         libudev-dev \
+        nasm \
+        yasm \
         ninja-build \
         pkg-config \
+        pkgconf \
         texinfo \
         wget \
       && rm -rf /var/lib/apt/lists/*; \
     fi
 
-# Install WebKitGTK dev (needed for wxWidgets webview) — try 4.0 first, then 4.1 on newer distros
+# Install WebKitGTK dev (needed for wxWidgets webview) — try 4.1 first (OrcaSlicer 2.5+), then 4.0
 RUN if [ "${USE_PREBUILT_DEPS}" = "true" ]; then \
       echo "Using prebuilt deps base; skipping webkit install"; \
     else \
       apt-get update \
-      && (apt-get install -y --no-install-recommends libwebkit2gtk-4.0-dev \
-          || apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev) \
+      && (apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev \
+          || apt-get install -y --no-install-recommends libwebkit2gtk-4.0-dev) \
       && rm -rf /var/lib/apt/lists/*; \
     fi
 
@@ -134,24 +141,29 @@ RUN mkdir -p OrcaSlicer/deps/build && \
     rm -rf /tmp/orca_deps_backup && \
     echo "Deps restored. Contents:" && ls -la OrcaSlicer/deps/build/ || true
 
-RUN --mount=type=cache,id=ccache-orca-${TARGETARCH},target=/root/.ccache --mount=type=cache,id=tmp-orca-${TARGETARCH},target=/opt/tmp bash -lc 'export TMPDIR=/opt/tmp; JOBS=${CI_MAX_JOBS:-$(nproc)}; cmake -S OrcaSlicer -B OrcaSlicer/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSLIC3R_STATIC=ON -DSLIC3R_GTK=3 -DCMAKE_PREFIX_PATH=/opt/orca/OrcaSlicer/deps/build/destdir/usr/local -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache && cmake --build OrcaSlicer/build --config Release --parallel "$JOBS"'
+RUN --mount=type=cache,id=ccache-orca-${TARGETARCH},target=/root/.ccache --mount=type=cache,id=tmp-orca-${TARGETARCH},target=/opt/tmp bash -lc 'set -e; export TMPDIR=/opt/tmp; JOBS=${CI_MAX_JOBS:-$(nproc)}; PREFIX=/opt/orca/OrcaSlicer/deps/build/OrcaSlicer_dep/usr/local; [ -d "$PREFIX" ] || PREFIX=/opt/orca/OrcaSlicer/deps/build/destdir/usr/local; cmake -S OrcaSlicer -B OrcaSlicer/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBBL_RELEASE_TO_PUBLIC=1 -DSLIC3R_GUI=OFF -DORCA_TOOLS=OFF -DSLIC3R_STATIC=ON -DCMAKE_PREFIX_PATH="$PREFIX" -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache && cmake --build OrcaSlicer/build --config Release --target libslic3r --parallel "$JOBS"'
 
 
 
 
+
+ARG NODE_VERSION
+FROM node:${NODE_VERSION}-bookworm-slim AS node_dist
 
 ARG BASE_CORE_IMAGE
 FROM ${BASE_CORE_IMAGE} AS addon-core
 ARG TARGETARCH
 ARG CI_MAX_JOBS
-# Ensure Node.js and npm are available to build the addon
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    curl \
-    nodejs \
-    npm \
-    clang \
-  && rm -rf /var/lib/apt/lists/*
+# Ensure Node.js 24 and npm are available to build the addon (cmake-js >= 8 requires Node >= 20.19 / 22.12)
+COPY --from=node_dist /usr/local/bin/node /usr/local/bin/node
+COPY --from=node_dist /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && \
+    ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && \
+    apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      clang \
+    && rm -rf /var/lib/apt/lists/*
 
 
 WORKDIR /opt/orca

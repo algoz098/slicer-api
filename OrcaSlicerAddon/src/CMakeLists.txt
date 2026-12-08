@@ -1,7 +1,16 @@
 cmake_minimum_required(VERSION 3.20)
-project(OrcaSlicerAddonCore LANGUAGES CXX)
+project(OrcaSlicerAddonCore VERSION 2.5.2 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(POLICY CMP0167)
+    cmake_policy(SET CMP0167 NEW)
+endif()
+if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+endif()
+if(MSVC)
+    set(CMAKE_MAP_IMPORTED_CONFIG_RELWITHDEBINFO RelWithDebInfo Release "")
+endif()
 find_package(Threads REQUIRED)
 
 # OrcaSlicerAddon source directory
@@ -57,6 +66,13 @@ add_library(orcacli_core STATIC
 
 # Ensure static core can be linked into shared engine (Linux/UNIX needs PIC)
 set_property(TARGET orcacli_core PROPERTY POSITION_INDEPENDENT_CODE ON)
+
+if(MSVC)
+    target_compile_options(orcacli_core PRIVATE
+        /bigobj /EHsc /utf-8 /wd4244 /wd4267 /wd4018 /wd4305
+        $<$<NOT:$<CXX_COMPILER_ID:Clang>>:/Zc:lambda>
+    )
+endif()
 
 
 # Reduce optimization level for heavy translation unit to lower RAM usage during build
@@ -179,9 +195,12 @@ set(_LIBSLIC3R_CGAL_CANDIDATES
 set(_SEMVER_CANDIDATES
     "${ORCASLICER_BUILD_DIR}/lib/Release/libsemver.a"
     "${ORCASLICER_BUILD_DIR}/lib/libsemver.a"
+    "${ORCASLICER_BUILD_DIR}/deps_src/semver/Release/libsemver.a"
+    "${ORCASLICER_BUILD_DIR}/deps_src/semver/libsemver.a"
     # Also check deps install prefixes produced by OrcaSlicer/deps build
     "${ORCASLICER_BUILD_DIR}/deps/usr/local/lib/libsemver.a"
     "${ORCASLICER_ROOT_DIR}/deps/build/destdir/usr/local/lib/libsemver.a"
+    "${ORCASLICER_ROOT_DIR}/deps/build/OrcaSlicer_dep/usr/local/lib/libsemver.a"
     "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libsemver.a"
 )
 
@@ -247,15 +266,23 @@ if(LIBSLIC3R_PATH AND SEMVER_PATH)
     set(_DEPS_PREFIX_CANDIDATE3 "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local")
     # Docker/CI builds may install directly under deps/build/OrcaSlicer_dep (no arch subdir)
     set(_DEPS_PREFIX_CANDIDATE4 "${ORCASLICER_ROOT_DIR}/deps/build/OrcaSlicer_dep/usr/local")
+    set(_DEPS_PREFIX_CANDIDATE5 "${ORCASLICER_ROOT_DIR}/deps/build/x64/OrcaSlicer_dep/usr/local")
     if(EXISTS "${_DEPS_PREFIX_CANDIDATE1}")
         set(ORCASLICER_DEPS_PREFIX "${_DEPS_PREFIX_CANDIDATE1}")
     elseif(EXISTS "${_DEPS_PREFIX_CANDIDATE2}")
         set(ORCASLICER_DEPS_PREFIX "${_DEPS_PREFIX_CANDIDATE2}")
     elseif(EXISTS "${_DEPS_PREFIX_CANDIDATE4}")
         set(ORCASLICER_DEPS_PREFIX "${_DEPS_PREFIX_CANDIDATE4}")
+    elseif(EXISTS "${_DEPS_PREFIX_CANDIDATE3}")
+        set(ORCASLICER_DEPS_PREFIX "${_DEPS_PREFIX_CANDIDATE3}")
+    elseif(WIN32 AND EXISTS "${_DEPS_PREFIX_CANDIDATE5}")
+        set(ORCASLICER_DEPS_PREFIX "${_DEPS_PREFIX_CANDIDATE5}")
     else()
         set(ORCASLICER_DEPS_PREFIX "${_DEPS_PREFIX_CANDIDATE3}")
     endif()
+
+    list(APPEND CMAKE_MODULE_PATH "${ORCASLICER_ROOT_DIR}/cmake/modules")
+    list(PREPEND CMAKE_PREFIX_PATH "${ORCASLICER_DEPS_PREFIX}")
 
     # Common prefix for 3rd party static libs installed by deps build
     set(ORCASLICER_DEPS_LIBDIR "${ORCASLICER_DEPS_PREFIX}/lib")
@@ -275,6 +302,7 @@ if(LIBSLIC3R_PATH AND SEMVER_PATH)
         ${ORCASLICER_ROOT_DIR}/deps_src/nanosvg
         ${ORCASLICER_ROOT_DIR}/deps_src/qoi
         ${ORCASLICER_DEPS_PREFIX}/include
+        ${ORCASLICER_DEPS_PREFIX}/include/eigen3
         ${ORCASLICER_DEPS_PREFIX}/include/opencascade
         ${ORCASLICER_DEPS_PREFIX}/include/occt
         ${ORCASLICER_BUILD_DIR}/src/libslic3r
@@ -304,14 +332,24 @@ if(LIBSLIC3R_PATH AND SEMVER_PATH)
 
     # NLopt linkage (required by libnest2d optimizers used by arrange)
     set(_HAVE_NLOPT FALSE)
-    find_package(NLopt QUIET)
+    if(WIN32)
+        find_package(NLopt CONFIG QUIET PATHS "${ORCASLICER_DEPS_PREFIX}" NO_DEFAULT_PATH)
+    else()
+        find_package(NLopt QUIET)
+    endif()
     if(TARGET NLopt::nlopt)
         set(_HAVE_NLOPT TRUE)
         target_link_libraries(orcacli_core NLopt::nlopt)
     else()
         set(_NLOPT_PREFIX "${ORCASLICER_DEPS_PREFIX}")
-        set(_NLOPT_LIB "${_NLOPT_PREFIX}/lib/libnlopt.a")
-        if(EXISTS "${_NLOPT_LIB}")
+        set(_NLOPT_LIB "")
+        foreach(_nlopt_name IN ITEMS "libnlopt.a" "nlopt.lib")
+            if(EXISTS "${_NLOPT_PREFIX}/lib/${_nlopt_name}")
+                set(_NLOPT_LIB "${_NLOPT_PREFIX}/lib/${_nlopt_name}")
+                break()
+            endif()
+        endforeach()
+        if(_NLOPT_LIB)
             set(_HAVE_NLOPT TRUE)
             target_link_libraries(orcacli_core "${_NLOPT_LIB}")
             target_include_directories(orcacli_core PRIVATE "${_NLOPT_PREFIX}/include")
@@ -343,6 +381,8 @@ set(_MINIZ_CANDIDATES
     "${ORCASLICER_BUILD_DIR}/deps_src/miniz/Release/libminiz_static.a"
     "${ORCASLICER_BUILD_DIR}/deps_src/miniz/libminiz_static.a"
     "${ORCASLICER_BUILD_DIR}/deps_src/miniz/Release/miniz_static.lib"
+    "${ORCASLICER_BUILD_DIR}/deps_src/miniz/RelWithDebInfo/miniz_static.lib"
+    "${ORCASLICER_BUILD_DIR}/deps_src/miniz/miniz_static.lib"
     "${ORCASLICER_BUILD_DIR}/deps_src/miniz/Release/miniz.lib"
 )
 set(LIBMINIZ_PATH "")
@@ -356,9 +396,9 @@ endforeach()
 if(WIN32)
     set(LIBPNG_PATH2 "${ORCASLICER_DEPS_LIBDIR}/libpng16.lib")
     set(LIBQHULL_PATH2 "${ORCASLICER_DEPS_LIBDIR}/qhullstatic_r.lib")
-    set(LIBMPFR_PATH2 "${ORCASLICER_DEPS_LIBDIR}/mpfr.lib")
+    set(LIBMPFR_PATH2 "${ORCASLICER_DEPS_LIBDIR}/libmpfr-4.lib")
     set(LIBGMPXX_PATH2 "${ORCASLICER_DEPS_LIBDIR}/gmpxx.lib")
-    set(LIBGMP_PATH2 "${ORCASLICER_DEPS_LIBDIR}/gmp.lib")
+    set(LIBGMP_PATH2 "${ORCASLICER_DEPS_LIBDIR}/libgmp-10.lib")
 else()
     set(LIBPNG_PATH2 "${ORCASLICER_DEPS_LIBDIR}/libpng16.a")
     set(LIBQHULL_PATH2 "${ORCASLICER_DEPS_LIBDIR}/libqhullstatic_r.a")
@@ -372,6 +412,8 @@ set(_QOI_CANDIDATES
     "${ORCASLICER_BUILD_DIR}/deps_src/qoi/Release/libqoi.a"
     "${ORCASLICER_BUILD_DIR}/deps_src/qoi/libqoi.a"
     "${ORCASLICER_BUILD_DIR}/deps_src/qoi/Release/qoi.lib"
+    "${ORCASLICER_BUILD_DIR}/deps_src/qoi/RelWithDebInfo/qoi.lib"
+    "${ORCASLICER_BUILD_DIR}/deps_src/qoi/qoi.lib"
 )
 set(LIBQOI_PATH "")
 foreach(p IN LISTS _QOI_CANDIDATES)
@@ -386,6 +428,8 @@ set(_GLU_CANDIDATES
     "${ORCASLICER_BUILD_DIR}/deps_src/glu-libtess/Release/libglu-libtess.a"
     "${ORCASLICER_BUILD_DIR}/deps_src/glu-libtess/libglu-libtess.a"
     "${ORCASLICER_BUILD_DIR}/deps_src/glu-libtess/Release/glu-libtess.lib"
+    "${ORCASLICER_BUILD_DIR}/deps_src/glu-libtess/RelWithDebInfo/glu-libtess.lib"
+    "${ORCASLICER_BUILD_DIR}/deps_src/glu-libtess/glu-libtess.lib"
 )
 set(LIBGLU_PATH "")
 foreach(p IN LISTS _GLU_CANDIDATES)
@@ -400,6 +444,8 @@ set(_MCUT_CANDIDATES
     "${ORCASLICER_BUILD_DIR}/deps_src/mcut/Release/libmcut.a"
     "${ORCASLICER_BUILD_DIR}/deps_src/mcut/libmcut.a"
     "${ORCASLICER_BUILD_DIR}/deps_src/mcut/Release/mcut.lib"
+    "${ORCASLICER_BUILD_DIR}/deps_src/mcut/RelWithDebInfo/mcut.lib"
+    "${ORCASLICER_BUILD_DIR}/deps_src/mcut/mcut.lib"
 )
 set(LIBMCUT_PATH "")
 foreach(p IN LISTS _MCUT_CANDIDATES)
@@ -408,9 +454,38 @@ foreach(p IN LISTS _MCUT_CANDIDATES)
         break()
     endif()
 endforeach()
+
+# libnest2d (if built as static lib by deps_src)
+set(_LIBNEST2D_CANDIDATES
+    "${ORCASLICER_BUILD_DIR}/deps_src/libnest2d/Release/liblibnest2d.a"
+    "${ORCASLICER_BUILD_DIR}/deps_src/libnest2d/liblibnest2d.a"
+    "${ORCASLICER_BUILD_DIR}/deps_src/libnest2d/Release/libnest2d.lib"
+    "${ORCASLICER_BUILD_DIR}/deps_src/libnest2d/RelWithDebInfo/libnest2d.lib"
+    "${ORCASLICER_BUILD_DIR}/deps_src/libnest2d/libnest2d.lib"
+)
+set(LIBNEST2D_PATH "")
+foreach(p IN LISTS _LIBNEST2D_CANDIDATES)
+    if(EXISTS "${p}")
+        set(LIBNEST2D_PATH "${p}")
+        break()
+    endif()
+endforeach()
+
 if(WIN32)
     set(LIBJPEG_PATH2 "${ORCASLICER_DEPS_LIBDIR}/jpeg-static.lib")
-    set(LIBQHULL_PATH2 "${ORCASLICER_DEPS_LIBDIR}/qhullstatic_r.lib")
+    set(LIBQHULL_PATH2 "")
+    foreach(_qhull_cand IN ITEMS
+        "${ORCASLICER_BUILD_DIR}/deps_src/qhull/Release/qhullstatic.lib"
+        "${ORCASLICER_BUILD_DIR}/deps_src/qhull/RelWithDebInfo/qhullstatic.lib"
+        "${ORCASLICER_BUILD_DIR}/deps_src/qhull/qhullstatic.lib"
+        "${ORCASLICER_DEPS_LIBDIR}/qhullstatic_r.lib"
+        "${ORCASLICER_DEPS_LIBDIR}/qhullstatic.lib"
+    )
+        if(EXISTS "${_qhull_cand}")
+            set(LIBQHULL_PATH2 "${_qhull_cand}")
+            break()
+        endif()
+    endforeach()
     set(QHULLCPP_PATH2 "${ORCASLICER_DEPS_LIBDIR}/qhullcpp.lib")
 else()
     set(LIBJPEG_PATH2 "${ORCASLICER_DEPS_LIBDIR}/libjpeg.a")
@@ -429,22 +504,7 @@ set(LIBGMP_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer
 set(LIBJPEG_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libjpeg.a")
 
 # Boost libraries
-if(WIN32)
-    # On Windows, Boost libs have versioned names like libboost_filesystem-vc144-mt-x64-1_84.lib
-    # Use GLOB to find the correct version
-    file(GLOB _BOOST_FS_GLOB "${ORCASLICER_DEPS_LIBDIR}/libboost_filesystem-*.lib")
-    file(GLOB _BOOST_LOG_GLOB "${ORCASLICER_DEPS_LIBDIR}/libboost_log-vc*.lib")
-    file(GLOB _BOOST_LOG_SETUP_GLOB "${ORCASLICER_DEPS_LIBDIR}/libboost_log_setup-*.lib")
-    file(GLOB _BOOST_THREAD_GLOB "${ORCASLICER_DEPS_LIBDIR}/libboost_thread-*.lib")
-    file(GLOB _BOOST_LOCALE_GLOB "${ORCASLICER_DEPS_LIBDIR}/libboost_locale-*.lib")
-    file(GLOB _BOOST_NOWIDE_GLOB "${ORCASLICER_DEPS_LIBDIR}/libboost_nowide-*.lib")
-    list(GET _BOOST_FS_GLOB 0 BOOST_FILESYSTEM_PATH2)
-    list(GET _BOOST_LOG_GLOB 0 BOOST_LOG_PATH2)
-    list(GET _BOOST_LOG_SETUP_GLOB 0 BOOST_LOG_SETUP_PATH2)
-    list(GET _BOOST_THREAD_GLOB 0 BOOST_THREAD_PATH2)
-    list(GET _BOOST_LOCALE_GLOB 0 BOOST_LOCALE_PATH2)
-    list(GET _BOOST_NOWIDE_GLOB 0 BOOST_NOWIDE_PATH2)
-else()
+if(NOT WIN32)
     set(BOOST_FILESYSTEM_PATH2 "${ORCASLICER_DEPS_LIBDIR}/libboost_filesystem.a")
     set(BOOST_LOG_PATH2 "${ORCASLICER_DEPS_LIBDIR}/libboost_log.a")
     set(BOOST_LOG_SETUP_PATH2 "${ORCASLICER_DEPS_LIBDIR}/libboost_log_setup.a")
@@ -458,50 +518,29 @@ set(BOOST_LOG_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSli
 set(BOOST_LOG_SETUP_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libboost_log_setup.a")
 set(BOOST_THREAD_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libboost_thread.a")
 
-# OpenCASCADE libraries (most essential ones)
-set(TKKERNEL_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKernel.a")
-set(TKBO_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKBO.a")
-set(TKSTEP_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKSTEP.a")
-set(TKSTEPBASE_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKSTEPBase.a")
-set(TKXCAF_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKXCAF.a")
-set(TKBINL_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKBinL.a")
-set(TKXMLL_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKXmlL.a")
-set(TKCAF_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKCAF.a")
-set(TKLCAF_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKLCAF.a")
-set(TKBREP_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKBRep.a")
-set(TKTOPALGO_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKTopAlgo.a")
-set(TKSERVICE_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKService.a")
-set(TKV3D_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKV3d.a")
-set(TKGEOMALGO_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKGeomAlgo.a")
-set(TKGEOMBASE_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKGeomBase.a")
-set(TKMESH_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKMesh.a")
-set(TKPRIM_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKPrim.a")
-set(TKG3D_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKG3d.a")
-set(TKMATH_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKMath.a")
-set(TKSHHEALING_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKShHealing.a")
-set(TKG2D_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKG2d.a")
-set(TKHLR_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKHLR.a")
+# OpenCASCADE libraries (support both OCCT 7.x in lib/ and OCCT 8.x in lib/occt/)
+set(_OCCT_LIB_DIRS
+    "${ORCASLICER_DEPS_LIBDIR}/occt"
+    "${ORCASLICER_DEPS_LIBDIR}"
+    "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/occt"
+    "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib"
+)
+# Order matters for single-pass static linking: dependents first, TKernel last; TKOffset before TKBool.
+set(_OCCT_MODULES
+    TKFillet TKOffset TKBool
+    TKDESTEP TKDE TKDEIGES TKDEOBJ TKDEPLY TKDESTL TKDEVRML TKDECascade TKExpress
+    TKXDESTEP TKSTEP TKSTEP209 TKSTEPAttr TKSTEPBase TKXDEIGES
+    TKXCAF TKXSBase TKVCAF TKCAF TKLCAF TKCDF
+    TKBinXCAF TKXmlXCAF TKBinL TKXmlL TKBin TKXml
+    TKFeat TKHelix TKXMesh TKRWMesh TKIGES TKSTL TKVRML
+    TKV3d TKService TKMesh TKBO TKPrim TKHLR
+    TKShHealing TKTopAlgo TKGeomAlgo TKBRep TKGeomBase TKG3d TKG2d TKMath
+    TKernel
+)
+
 set(BOOST_LOCALE_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libboost_locale.a")
 set(BOOST_NOWIDE_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libboost_nowide.a")
-set(TKCDF_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKCDF.a")
-
-
-set(TKXDESTEP_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKXDESTEP.a")
-set(TKXMLXCAF_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKXmlXCAF.a")
-set(TKBINXCAF_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKBinXCAF.a")
-set(TKVCAF_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKVCAF.a")
 set(QHULLCPP_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libqhullcpp.a")
-set(TKXSBASE_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKXSBase.a")
-set(TKBIN_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKBin.a")
-set(TKBOOL_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKBool.a")
-set(TKIGES_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKIGES.a")
-set(TKSTEP209_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKSTEP209.a")
-set(TKSTEPATTR_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKSTEPAttr.a")
-set(TKSTL_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKSTL.a")
-set(TKRWMESH_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKRWMesh.a")
-set(TKVRML_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKVRML.a")
-set(TKXDEIGES_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKXDEIGES.a")
-set(TKXML_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libTKXml.a")
 set(ADMESH_PATH "${ORCASLICER_ROOT_DIR}/build/${ORCASLICER_ARCH}/deps_src/admesh/Release/libadmesh.a")
 set(FREETYPE_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libfreetype.a")
 
@@ -510,6 +549,11 @@ set(_LIBNOISE_CANDIDATES2
     "${ORCASLICER_DEPS_LIBDIR}/liblibnoise_static.a"
     "${ORCASLICER_DEPS_LIBDIR}/libnoise_static.a"
     "${ORCASLICER_DEPS_LIBDIR}/libnoise.a"
+    "${ORCASLICER_DEPS_LIBDIR}/libnoise_static.lib"
+    "${ORCASLICER_DEPS_LIBDIR}/noise_static.lib"
+    "${ORCASLICER_DEPS_LIBDIR}/liblibnoise_static.lib"
+    "${ORCASLICER_DEPS_LIBDIR}/libnoise.lib"
+    "${ORCASLICER_DEPS_LIBDIR}/noise.lib"
 )
 set(LIBNOISE_PATH2 "")
 foreach(p IN LISTS _LIBNOISE_CANDIDATES2)
@@ -526,6 +570,8 @@ set(LIBNOISE_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlic
 set(_CLIPPER_CANDIDATES
     "${ORCASLICER_BUILD_DIR}/deps_src/clipper/Release/libclipper.a"
     "${ORCASLICER_BUILD_DIR}/deps_src/clipper/libclipper.a"
+    "${ORCASLICER_BUILD_DIR}/deps_src/clipper/Release/clipper.lib"
+    "${ORCASLICER_BUILD_DIR}/deps_src/clipper/clipper.lib"
 )
 set(LIBCLIPPER_PATH "")
 foreach(p IN LISTS _CLIPPER_CANDIDATES)
@@ -539,6 +585,9 @@ endforeach()
 set(_CLIPPER2_CANDIDATES
     "${ORCASLICER_BUILD_DIR}/deps_src/clipper2/Release/libClipper2.a"
     "${ORCASLICER_BUILD_DIR}/deps_src/clipper2/libClipper2.a"
+    "${ORCASLICER_BUILD_DIR}/deps_src/clipper2/Release/Clipper2.lib"
+    "${ORCASLICER_BUILD_DIR}/deps_src/clipper2/RelWithDebInfo/Clipper2.lib"
+    "${ORCASLICER_BUILD_DIR}/deps_src/clipper2/Clipper2.lib"
 )
 set(LIBCLIPPER2_PATH "")
 foreach(p IN LISTS _CLIPPER2_CANDIDATES)
@@ -553,22 +602,49 @@ if(EXISTS "${LIBCLIPPER2_PATH}" AND ENABLE_LIBSLIC3R)
     target_link_libraries(orcacli_core ${LIBCLIPPER2_PATH})
 endif()
 
-# TBB
-if(EXISTS "${LIBTBB_PATH2}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found libtbb at: ${LIBTBB_PATH2}")
-    target_link_libraries(orcacli_core ${LIBTBB_PATH2})
-elseif(EXISTS "${LIBTBB_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found libtbb at: ${LIBTBB_PATH}")
-    target_link_libraries(orcacli_core ${LIBTBB_PATH})
+if(EXISTS "${LIBNEST2D_PATH}" AND ENABLE_LIBSLIC3R)
+    message(STATUS "Found libnest2d at: ${LIBNEST2D_PATH}")
+    target_link_libraries(orcacli_core "${LIBNEST2D_PATH}")
 endif()
 
-# TBB malloc
-if(EXISTS "${LIBTBBMALLOC_PATH2}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found libtbbmalloc at: ${LIBTBBMALLOC_PATH2}")
-    target_link_libraries(orcacli_core ${LIBTBBMALLOC_PATH2})
-elseif(EXISTS "${LIBTBBMALLOC_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found libtbbmalloc at: ${LIBTBBMALLOC_PATH}")
-    target_link_libraries(orcacli_core ${LIBTBBMALLOC_PATH})
+# TBB
+if(WIN32 AND ENABLE_LIBSLIC3R)
+    find_package(TBB CONFIG QUIET PATHS "${ORCASLICER_DEPS_PREFIX}" NO_DEFAULT_PATH)
+    if(TARGET TBB::tbb)
+        message(STATUS "Found TBB config targets (TBB::tbb)")
+        target_link_libraries(orcacli_core TBB::tbb)
+        if(TARGET TBB::tbbmalloc)
+            target_link_libraries(orcacli_core TBB::tbbmalloc)
+        endif()
+    else()
+        foreach(_tbb_cand IN ITEMS "${ORCASLICER_DEPS_LIBDIR}/tbb12.lib" "${ORCASLICER_DEPS_LIBDIR}/tbb.lib")
+            if(EXISTS "${_tbb_cand}")
+                message(STATUS "Found Windows TBB at: ${_tbb_cand}")
+                target_link_libraries(orcacli_core "${_tbb_cand}")
+                break()
+            endif()
+        endforeach()
+        if(EXISTS "${LIBTBBMALLOC_PATH2}")
+            message(STATUS "Found Windows tbbmalloc at: ${LIBTBBMALLOC_PATH2}")
+            target_link_libraries(orcacli_core "${LIBTBBMALLOC_PATH2}")
+        endif()
+    endif()
+else()
+    if(EXISTS "${LIBTBB_PATH2}" AND ENABLE_LIBSLIC3R)
+        message(STATUS "Found libtbb at: ${LIBTBB_PATH2}")
+        target_link_libraries(orcacli_core ${LIBTBB_PATH2})
+    elseif(EXISTS "${LIBTBB_PATH}" AND ENABLE_LIBSLIC3R)
+        message(STATUS "Found libtbb at: ${LIBTBB_PATH}")
+        target_link_libraries(orcacli_core ${LIBTBB_PATH})
+    endif()
+
+    if(EXISTS "${LIBTBBMALLOC_PATH2}" AND ENABLE_LIBSLIC3R)
+        message(STATUS "Found libtbbmalloc at: ${LIBTBBMALLOC_PATH2}")
+        target_link_libraries(orcacli_core ${LIBTBBMALLOC_PATH2})
+    elseif(EXISTS "${LIBTBBMALLOC_PATH}" AND ENABLE_LIBSLIC3R)
+        message(STATUS "Found libtbbmalloc at: ${LIBTBBMALLOC_PATH}")
+        target_link_libraries(orcacli_core ${LIBTBBMALLOC_PATH})
+    endif()
 endif()
 
 # miniz
@@ -578,17 +654,42 @@ if(EXISTS "${LIBMINIZ_PATH}" AND ENABLE_LIBSLIC3R)
 endif()
 
 # PNG (prefixed to prusaslicer_)
-if(EXISTS "${LIBPNG_PATH2}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found libpng at: ${LIBPNG_PATH2}")
-    target_link_libraries(orcacli_core ${LIBPNG_PATH2})
-elseif(EXISTS "${LIBPNG_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found libpng at: ${LIBPNG_PATH}")
-    target_link_libraries(orcacli_core ${LIBPNG_PATH})
+if(WIN32 AND ENABLE_LIBSLIC3R)
+    find_package(PNG CONFIG QUIET PATHS "${ORCASLICER_DEPS_PREFIX}" NO_DEFAULT_PATH)
+    if(TARGET PNG::png_static)
+        message(STATUS "Found PNG config target (PNG::png_static)")
+        target_link_libraries(orcacli_core PNG::png_static)
+    elseif(TARGET PNG::PNG)
+        message(STATUS "Found PNG config target (PNG::PNG)")
+        target_link_libraries(orcacli_core PNG::PNG)
+    else()
+        find_library(_WIN_PNG_LIB
+            NAMES libpng16_static libpng16 png16 libpng
+            PATHS "${ORCASLICER_DEPS_LIBDIR}"
+            NO_DEFAULT_PATH)
+        if(_WIN_PNG_LIB)
+            message(STATUS "Found Windows libpng at: ${_WIN_PNG_LIB}")
+            target_link_libraries(orcacli_core "${_WIN_PNG_LIB}")
+        endif()
+    endif()
+else()
+    if(EXISTS "${LIBPNG_PATH2}" AND ENABLE_LIBSLIC3R)
+        message(STATUS "Found libpng at: ${LIBPNG_PATH2}")
+        target_link_libraries(orcacli_core ${LIBPNG_PATH2})
+    elseif(EXISTS "${LIBPNG_PATH}" AND ENABLE_LIBSLIC3R)
+        message(STATUS "Found libpng at: ${LIBPNG_PATH}")
+        target_link_libraries(orcacli_core ${LIBPNG_PATH})
+    endif()
 endif()
 
-if(EXISTS "${LIBQHULL_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found libqhull at: ${LIBQHULL_PATH}")
-    target_link_libraries(orcacli_core ${LIBQHULL_PATH})
+if(ENABLE_LIBSLIC3R)
+    if(EXISTS "${LIBQHULL_PATH2}")
+        message(STATUS "Found qhull at: ${LIBQHULL_PATH2}")
+        target_link_libraries(orcacli_core "${LIBQHULL_PATH2}")
+    elseif(EXISTS "${LIBQHULL_PATH}")
+        message(STATUS "Found libqhull at: ${LIBQHULL_PATH}")
+        target_link_libraries(orcacli_core "${LIBQHULL_PATH}")
+    endif()
 endif()
 
 # MPFR/GMP: prefer deps install prefix, include gmpxx when available. Order matters for static linking.
@@ -634,64 +735,203 @@ if(EXISTS "${LIBMCUT_PATH}" AND ENABLE_LIBSLIC3R)
 endif()
 
 # JPEG
-if(EXISTS "${LIBJPEG_PATH2}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found libjpeg at: ${LIBJPEG_PATH2}")
-    target_link_libraries(orcacli_core ${LIBJPEG_PATH2})
-elseif(EXISTS "${LIBJPEG_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found libjpeg at: ${LIBJPEG_PATH}")
-    target_link_libraries(orcacli_core ${LIBJPEG_PATH})
+if(WIN32 AND ENABLE_LIBSLIC3R)
+    find_package(libjpeg-turbo CONFIG QUIET PATHS "${ORCASLICER_DEPS_PREFIX}" NO_DEFAULT_PATH)
+    if(TARGET libjpeg-turbo::jpeg-static)
+        message(STATUS "Found libjpeg-turbo config target")
+        target_link_libraries(orcacli_core libjpeg-turbo::jpeg-static)
+    elseif(EXISTS "${LIBJPEG_PATH2}")
+        message(STATUS "Found libjpeg at: ${LIBJPEG_PATH2}")
+        target_link_libraries(orcacli_core "${LIBJPEG_PATH2}")
+    endif()
+else()
+    if(EXISTS "${LIBJPEG_PATH2}" AND ENABLE_LIBSLIC3R)
+        message(STATUS "Found libjpeg at: ${LIBJPEG_PATH2}")
+        target_link_libraries(orcacli_core ${LIBJPEG_PATH2})
+    elseif(EXISTS "${LIBJPEG_PATH}" AND ENABLE_LIBSLIC3R)
+        message(STATUS "Found libjpeg at: ${LIBJPEG_PATH}")
+        target_link_libraries(orcacli_core ${LIBJPEG_PATH})
+    endif()
 endif()
 
-# Link Boost libraries (prefer deps install prefix)
+# Link Boost and 3rd-party deps libraries (prefer deps install prefix)
+if(ENABLE_LIBSLIC3R)
+    set(_ORCA_BOOST_COMPONENTS
+        filesystem log log_setup thread chrono locale nowide
+        iostreams regex date_time atomic system program_options
+    )
+    if(WIN32)
+        set(Boost_USE_STATIC_LIBS ON)
+        set(Boost_NO_SYSTEM_PATHS TRUE)
+        find_package(Boost 1.83.0 QUIET COMPONENTS ${_ORCA_BOOST_COMPONENTS} PATHS "${ORCASLICER_DEPS_PREFIX}" NO_DEFAULT_PATH)
+        if(Boost_FOUND)
+            message(STATUS "Found Boost via CMake config (${Boost_VERSION})")
+            foreach(_boost_comp IN LISTS _ORCA_BOOST_COMPONENTS)
+                if(TARGET Boost::${_boost_comp})
+                    target_link_libraries(orcacli_core Boost::${_boost_comp})
+                endif()
+            endforeach()
+        else()
+            foreach(_boost_comp IN LISTS _ORCA_BOOST_COMPONENTS)
+                file(GLOB _boost_glob
+                    "${ORCASLICER_DEPS_LIBDIR}/libboost_${_boost_comp}*.lib"
+                    "${ORCASLICER_DEPS_LIBDIR}/boost_${_boost_comp}*.lib"
+                )
+                if(_boost_glob)
+                    list(GET _boost_glob 0 _boost_lib)
+                    message(STATUS "Found boost_${_boost_comp} at: ${_boost_lib}")
+                    target_link_libraries(orcacli_core "${_boost_lib}")
+                endif()
+            endforeach()
+        endif()
+    else()
+        foreach(_boost_comp IN LISTS _ORCA_BOOST_COMPONENTS)
+            set(_boost_cand1 "${ORCASLICER_DEPS_LIBDIR}/libboost_${_boost_comp}.a")
+            set(_boost_cand2 "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libboost_${_boost_comp}.a")
+            if(EXISTS "${_boost_cand1}")
+                message(STATUS "Found boost_${_boost_comp} at: ${_boost_cand1}")
+                target_link_libraries(orcacli_core "${_boost_cand1}")
+            elseif(EXISTS "${_boost_cand2}")
+                message(STATUS "Found boost_${_boost_comp} at: ${_boost_cand2}")
+                target_link_libraries(orcacli_core "${_boost_cand2}")
+            endif()
+        endforeach()
+    endif()
 
-# Prefer OCCT libs from deps install prefix if present (override paths)
-set(_OCCT_LIBDIR "${ORCASLICER_DEPS_LIBDIR}")
-if(EXISTS "${_OCCT_LIBDIR}/libTKernel.a")
-    set(TKKERNEL_PATH "${_OCCT_LIBDIR}/libTKernel.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKBO.a")
-    set(TKBO_PATH "${_OCCT_LIBDIR}/libTKBO.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKSTEP.a")
-    set(TKSTEP_PATH "${_OCCT_LIBDIR}/libTKSTEP.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKSTEPBase.a")
-    set(TKSTEPBASE_PATH "${_OCCT_LIBDIR}/libTKSTEPBase.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKXCAF.a")
-    set(TKXCAF_PATH "${_OCCT_LIBDIR}/libTKXCAF.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKBinL.a")
-    set(TKBINL_PATH "${_OCCT_LIBDIR}/libTKBinL.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKXmlL.a")
-    set(TKXMLL_PATH "${_OCCT_LIBDIR}/libTKXmlL.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKCAF.a")
-    set(TKCAF_PATH "${_OCCT_LIBDIR}/libTKCAF.a")
+    # Additional OrcaSlicer 2.5+ dependencies (Assimp, Draco, SolveSpace, OpenCV, OpenVDB/OpenEXR/Blosc)
+    if(WIN32)
+        find_package(assimp CONFIG QUIET PATHS "${ORCASLICER_DEPS_PREFIX}" NO_DEFAULT_PATH)
+        if(TARGET assimp::assimp)
+            message(STATUS "Found assimp config target")
+            target_link_libraries(orcacli_core assimp::assimp)
+        else()
+            file(GLOB _WIN_ASSIMP_GLOB "${ORCASLICER_DEPS_LIBDIR}/assimp*.lib")
+            if(_WIN_ASSIMP_GLOB)
+                list(GET _WIN_ASSIMP_GLOB 0 _WIN_ASSIMP_LIB)
+                message(STATUS "Found assimp at: ${_WIN_ASSIMP_LIB}")
+                target_link_libraries(orcacli_core "${_WIN_ASSIMP_LIB}")
+            endif()
+        endif()
 
+        find_package(Draco CONFIG QUIET PATHS "${ORCASLICER_DEPS_PREFIX}" "${ORCASLICER_DEPS_PREFIX}/share/cmake/draco" NO_DEFAULT_PATH)
+        if(TARGET draco::draco)
+            message(STATUS "Found draco config target")
+            target_link_libraries(orcacli_core draco::draco)
+        else()
+            find_library(_WIN_DRACO_LIB NAMES draco draco_static PATHS "${ORCASLICER_DEPS_LIBDIR}" NO_DEFAULT_PATH)
+            if(_WIN_DRACO_LIB)
+                message(STATUS "Found draco at: ${_WIN_DRACO_LIB}")
+                target_link_libraries(orcacli_core "${_WIN_DRACO_LIB}")
+            endif()
+        endif()
 
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKLCAF.a")
-    set(TKLCAF_PATH "${_OCCT_LIBDIR}/libTKLCAF.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKBRep.a")
-    set(TKBREP_PATH "${_OCCT_LIBDIR}/libTKBRep.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKTopAlgo.a")
-    set(TKTOPALGO_PATH "${_OCCT_LIBDIR}/libTKTopAlgo.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKService.a")
-    set(TKSERVICE_PATH "${_OCCT_LIBDIR}/libTKService.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKV3d.a")
-    set(TKV3D_PATH "${_OCCT_LIBDIR}/libTKV3d.a")
+        find_package(SLVS CONFIG QUIET PATHS "${ORCASLICER_DEPS_PREFIX}" NO_DEFAULT_PATH)
+        if(TARGET SLVS::slvs)
+            message(STATUS "Found SLVS config target")
+            target_link_libraries(orcacli_core SLVS::slvs)
+        elseif(EXISTS "${ORCASLICER_DEPS_LIBDIR}/slvs.lib")
+            message(STATUS "Found slvs at: ${ORCASLICER_DEPS_LIBDIR}/slvs.lib")
+            target_link_libraries(orcacli_core "${ORCASLICER_DEPS_LIBDIR}/slvs.lib")
+        endif()
+
+        find_package(OpenCV CONFIG QUIET core PATHS
+            "${ORCASLICER_DEPS_PREFIX}"
+            "${ORCASLICER_DEPS_LIBDIR}/cmake/opencv4"
+            "${ORCASLICER_DEPS_PREFIX}/x64/vc17/staticlib"
+            "${ORCASLICER_DEPS_PREFIX}/x64/vc16/staticlib"
+            NO_DEFAULT_PATH)
+        if(TARGET opencv_world)
+            message(STATUS "Found OpenCV config target (opencv_world)")
+            target_link_libraries(orcacli_core opencv_world)
+        else()
+            file(GLOB _WIN_OPENCV_GLOB
+                "${ORCASLICER_DEPS_PREFIX}/x64/*/staticlib/opencv_world*.lib"
+                "${ORCASLICER_DEPS_LIBDIR}/opencv_world*.lib"
+            )
+            if(_WIN_OPENCV_GLOB)
+                list(GET _WIN_OPENCV_GLOB 0 _WIN_OPENCV_LIB)
+                message(STATUS "Found OpenCV at: ${_WIN_OPENCV_LIB}")
+                target_link_libraries(orcacli_core "${_WIN_OPENCV_LIB}")
+                file(GLOB _WIN_OPENCV_3RD
+                    "${ORCASLICER_DEPS_PREFIX}/x64/*/staticlib/ipp*.lib"
+                    "${ORCASLICER_DEPS_PREFIX}/x64/*/staticlib/ittnotify*.lib"
+                    "${ORCASLICER_DEPS_LIBDIR}/opencv4/3rdparty/*.lib"
+                )
+                if(_WIN_OPENCV_3RD)
+                    target_link_libraries(orcacli_core ${_WIN_OPENCV_3RD})
+                endif()
+            endif()
+        endif()
+
+        set(OPENVDB_USE_STATIC_LIBS ON)
+        set(USE_BLOSC TRUE)
+        find_package(OpenVDB 5.0 QUIET COMPONENTS openvdb)
+        if(TARGET OpenVDB::openvdb)
+            message(STATUS "Found OpenVDB config target (OpenVDB::openvdb)")
+            foreach(_vdb_tgt IN ITEMS IlmBase::Half Blosc::blosc Blosc::blosc_static)
+                if(TARGET ${_vdb_tgt})
+                    set_target_properties(${_vdb_tgt} PROPERTIES MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release)
+                endif()
+            endforeach()
+            target_link_libraries(orcacli_core OpenVDB::openvdb)
+        else()
+            foreach(_vdb_name IN ITEMS libopenvdb.lib openvdb.lib libblosc.lib blosc.lib
+                    IlmImf-2_5.lib IlmImfUtil-2_5.lib Iex-2_5.lib IexMath-2_5.lib Imath-2_5.lib IlmThread-2_5.lib Half-2_5.lib)
+                if(EXISTS "${ORCASLICER_DEPS_LIBDIR}/${_vdb_name}")
+                    message(STATUS "Found ${_vdb_name} in deps libdir")
+                    target_link_libraries(orcacli_core "${ORCASLICER_DEPS_LIBDIR}/${_vdb_name}")
+                endif()
+            endforeach()
+        endif()
+    else()
+        foreach(_extra_lib IN ITEMS
+            assimp draco slvs
+            opencv_world
+            openvdb blosc
+            IlmImf-2_5 IlmImfUtil-2_5 Iex-2_5 IexMath-2_5 Imath-2_5 IlmThread-2_5 Half-2_5
+        )
+            set(_extra_found "")
+            foreach(_dir IN ITEMS
+                "${ORCASLICER_DEPS_LIBDIR}"
+                "${ORCASLICER_DEPS_LIBDIR}/opencv4/3rdparty"
+                "${ORCASLICER_ROOT_DIR}/deps/build/OrcaSlicer_dep/usr/local/lib"
+                "${ORCASLICER_ROOT_DIR}/deps/build/OrcaSlicer_dep/usr/local/lib/opencv4/3rdparty"
+                "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib"
+                "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/opencv4/3rdparty"
+            )
+                foreach(_name IN ITEMS "lib${_extra_lib}.a" "${_extra_lib}.lib" "lib${_extra_lib}.lib")
+                    if(EXISTS "${_dir}/${_name}")
+                        set(_extra_found "${_dir}/${_name}")
+                        break()
+                    endif()
+                endforeach()
+                if(_extra_found)
+                    break()
+                endif()
+            endforeach()
+            if(_extra_found)
+                message(STATUS "Found ${_extra_lib} at: ${_extra_found}")
+                target_link_libraries(orcacli_core "${_extra_found}")
+            endif()
+        endforeach()
+        file(GLOB _UNIX_OPENCV_3RD
+            "${ORCASLICER_DEPS_LIBDIR}/opencv4/3rdparty/*.a"
+            "${ORCASLICER_ROOT_DIR}/deps/build/OrcaSlicer_dep/usr/local/lib/opencv4/3rdparty/*.a"
+        )
+        if(_UNIX_OPENCV_3RD)
+            list(REMOVE_DUPLICATES _UNIX_OPENCV_3RD)
+            target_link_libraries(orcacli_core ${_UNIX_OPENCV_3RD})
+        endif()
+    endif()
 endif()
 
 # admesh (support both multi/single-config)
 set(_ADMESH_CANDIDATES
     "${ORCASLICER_BUILD_DIR}/deps_src/admesh/Release/libadmesh.a"
     "${ORCASLICER_BUILD_DIR}/deps_src/admesh/libadmesh.a"
+    "${ORCASLICER_BUILD_DIR}/deps_src/admesh/Release/admesh.lib"
+    "${ORCASLICER_BUILD_DIR}/deps_src/admesh/RelWithDebInfo/admesh.lib"
+    "${ORCASLICER_BUILD_DIR}/deps_src/admesh/admesh.lib"
 )
 set(ADMESH_PATH2 "")
 foreach(p IN LISTS _ADMESH_CANDIDATES)
@@ -701,176 +941,19 @@ foreach(p IN LISTS _ADMESH_CANDIDATES)
     endif()
 endforeach()
 
-if(EXISTS "${_OCCT_LIBDIR}/libTKGeomAlgo.a")
-    set(TKGEOMALGO_PATH "${_OCCT_LIBDIR}/libTKGeomAlgo.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKGeomBase.a")
-    set(TKGEOMBASE_PATH "${_OCCT_LIBDIR}/libTKGeomBase.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKMesh.a")
-    set(TKMESH_PATH "${_OCCT_LIBDIR}/libTKMesh.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKPrim.a")
-    set(TKPRIM_PATH "${_OCCT_LIBDIR}/libTKPrim.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKG3d.a")
-    set(TKG3D_PATH "${_OCCT_LIBDIR}/libTKG3d.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKMath.a")
-    set(TKMATH_PATH "${_OCCT_LIBDIR}/libTKMath.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKShHealing.a")
-    set(TKSHHEALING_PATH "${_OCCT_LIBDIR}/libTKShHealing.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKG2d.a")
-    set(TKG2D_PATH "${_OCCT_LIBDIR}/libTKG2d.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKHLR.a")
-    set(TKHLR_PATH "${_OCCT_LIBDIR}/libTKHLR.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKCDF.a")
-    set(TKCDF_PATH "${_OCCT_LIBDIR}/libTKCDF.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKXDESTEP.a")
-    set(TKXDESTEP_PATH "${_OCCT_LIBDIR}/libTKXDESTEP.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKXmlXCAF.a")
-    set(TKXMLXCAF_PATH "${_OCCT_LIBDIR}/libTKXmlXCAF.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKBinXCAF.a")
-    set(TKBINXCAF_PATH "${_OCCT_LIBDIR}/libTKBinXCAF.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKVCAF.a")
-    set(TKVCAF_PATH "${_OCCT_LIBDIR}/libTKVCAF.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKXSBase.a")
-    set(TKXSBASE_PATH "${_OCCT_LIBDIR}/libTKXSBase.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKBin.a")
-    set(TKBIN_PATH "${_OCCT_LIBDIR}/libTKBin.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKBool.a")
-    set(TKBOOL_PATH "${_OCCT_LIBDIR}/libTKBool.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKIGES.a")
-    set(TKIGES_PATH "${_OCCT_LIBDIR}/libTKIGES.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKSTEP209.a")
-    set(TKSTEP209_PATH "${_OCCT_LIBDIR}/libTKSTEP209.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKSTEPAttr.a")
-    set(TKSTEPATTR_PATH "${_OCCT_LIBDIR}/libTKSTEPAttr.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKSTL.a")
-    set(TKSTL_PATH "${_OCCT_LIBDIR}/libTKSTL.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKRWMesh.a")
-    set(TKRWMESH_PATH "${_OCCT_LIBDIR}/libTKRWMesh.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKVRML.a")
-    set(TKVRML_PATH "${_OCCT_LIBDIR}/libTKVRML.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKXDEIGES.a")
-    set(TKXDEIGES_PATH "${_OCCT_LIBDIR}/libTKXDEIGES.a")
-endif()
-if(EXISTS "${_OCCT_LIBDIR}/libTKXml.a")
-    set(TKXML_PATH "${_OCCT_LIBDIR}/libTKXml.a")
-endif()
-
 # Prefer Freetype from deps install prefix
 if(EXISTS "${ORCASLICER_DEPS_LIBDIR}/libfreetype.a")
     set(FREETYPE_PATH "${ORCASLICER_DEPS_LIBDIR}/libfreetype.a")
+elseif(EXISTS "${ORCASLICER_DEPS_LIBDIR}/freetype.lib")
+    set(FREETYPE_PATH "${ORCASLICER_DEPS_LIBDIR}/freetype.lib")
 endif()
 
-if(EXISTS "${BOOST_FILESYSTEM_PATH2}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found boost_filesystem at: ${BOOST_FILESYSTEM_PATH2}")
-    target_link_libraries(orcacli_core ${BOOST_FILESYSTEM_PATH2})
-elseif(EXISTS "${BOOST_FILESYSTEM_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found boost_filesystem at: ${BOOST_FILESYSTEM_PATH}")
-    target_link_libraries(orcacli_core ${BOOST_FILESYSTEM_PATH})
-endif()
-
-if(EXISTS "${BOOST_LOG_PATH2}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found boost_log at: ${BOOST_LOG_PATH2}")
-    target_link_libraries(orcacli_core ${BOOST_LOG_PATH2})
-elseif(EXISTS "${BOOST_LOG_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found boost_log at: ${BOOST_LOG_PATH}")
-    target_link_libraries(orcacli_core ${BOOST_LOG_PATH})
-
-
-endif()
-
-if(EXISTS "${BOOST_LOG_SETUP_PATH2}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found boost_log_setup at: ${BOOST_LOG_SETUP_PATH2}")
-    target_link_libraries(orcacli_core ${BOOST_LOG_SETUP_PATH2})
-elseif(EXISTS "${BOOST_LOG_SETUP_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found boost_log_setup at: ${BOOST_LOG_SETUP_PATH}")
-    target_link_libraries(orcacli_core ${BOOST_LOG_SETUP_PATH})
-endif()
-
-if(EXISTS "${BOOST_THREAD_PATH2}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found boost_thread at: ${BOOST_THREAD_PATH2}")
-    target_link_libraries(orcacli_core ${BOOST_THREAD_PATH2})
-elseif(EXISTS "${BOOST_THREAD_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found boost_thread at: ${BOOST_THREAD_PATH}")
-    target_link_libraries(orcacli_core ${BOOST_THREAD_PATH})
-endif()
-
-# boost_chrono (required for STEP.cpp sleep_for)
-set(BOOST_CHRONO_PATH2 "${ORCASLICER_DEPS_PREFIX}/lib/libboost_chrono.a")
-set(BOOST_CHRONO_PATH "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/lib/libboost_chrono.a")
-if(EXISTS "${BOOST_CHRONO_PATH2}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found boost_chrono at: ${BOOST_CHRONO_PATH2}")
-    target_link_libraries(orcacli_core ${BOOST_CHRONO_PATH2})
-elseif(EXISTS "${BOOST_CHRONO_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found boost_chrono at: ${BOOST_CHRONO_PATH}")
-    target_link_libraries(orcacli_core ${BOOST_CHRONO_PATH})
-endif()
-
-# Begin linker group to handle static OCCT cyclic deps (not supported on Apple ld)
-if(ENABLE_LIBSLIC3R AND NOT APPLE)
+# Begin linker group to handle static OCCT cyclic deps (GNU ld only; not supported on Apple ld or MSVC link.exe)
+if(ENABLE_LIBSLIC3R AND NOT APPLE AND NOT WIN32)
     target_link_libraries(orcacli_core -Wl,--start-group)
 endif()
 
-# Link OpenCASCADE libraries
-if(EXISTS "${TKKERNEL_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKernel at: ${TKKERNEL_PATH}")
-    target_link_libraries(orcacli_core ${TKKERNEL_PATH})
-
-
-endif()
-
-if(EXISTS "${TKBO_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKBO at: ${TKBO_PATH}")
-    target_link_libraries(orcacli_core ${TKBO_PATH})
-endif()
-
-if(EXISTS "${TKSTEP_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKSTEP at: ${TKSTEP_PATH}")
-    target_link_libraries(orcacli_core ${TKSTEP_PATH})
-endif()
-
-if(EXISTS "${TKSTEPBASE_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKSTEPBase at: ${TKSTEPBASE_PATH}")
-    target_link_libraries(orcacli_core ${TKSTEPBASE_PATH})
-endif()
-
-if(EXISTS "${TKXCAF_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKXCAF at: ${TKXCAF_PATH}")
-    target_link_libraries(orcacli_core ${TKXCAF_PATH})
-endif()
-
-if(EXISTS "${TKBINL_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKBinL at: ${TKBINL_PATH}")
-    target_link_libraries(orcacli_core ${TKBINL_PATH})
-endif()
-
-if(EXISTS "${TKXMLL_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKXmlL at: ${TKXMLL_PATH}")
-    target_link_libraries(orcacli_core ${TKXMLL_PATH})
-endif()
-
-# libnoise
+# libnoise & libclipper (legacy 2.3.x)
 if(ENABLE_LIBSLIC3R)
     if(EXISTS "${LIBNOISE_PATH2}")
         message(STATUS "Found libnoise at: ${LIBNOISE_PATH2}")
@@ -886,123 +969,26 @@ if(EXISTS "${LIBCLIPPER_PATH}" AND ENABLE_LIBSLIC3R)
     target_link_libraries(orcacli_core ${LIBCLIPPER_PATH})
 endif()
 
-if(EXISTS "${TKCAF_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKCAF at: ${TKCAF_PATH}")
-    target_link_libraries(orcacli_core ${TKCAF_PATH})
-endif()
-
-if(EXISTS "${TKLCAF_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKLCAF at: ${TKLCAF_PATH}")
-    target_link_libraries(orcacli_core ${TKLCAF_PATH})
-endif()
-
-if(EXISTS "${TKBREP_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKBRep at: ${TKBREP_PATH}")
-    target_link_libraries(orcacli_core ${TKBREP_PATH})
-endif()
-
-if(EXISTS "${TKTOPALGO_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKTopAlgo at: ${TKTOPALGO_PATH}")
-    target_link_libraries(orcacli_core ${TKTOPALGO_PATH})
-endif()
-
-if(EXISTS "${TKSERVICE_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKService at: ${TKSERVICE_PATH}")
-    target_link_libraries(orcacli_core ${TKSERVICE_PATH})
-endif()
-
-if(EXISTS "${TKV3D_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKV3d at: ${TKV3D_PATH}")
-    target_link_libraries(orcacli_core ${TKV3D_PATH})
-endif()
-
-if(EXISTS "${TKGEOMALGO_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKGeomAlgo at: ${TKGEOMALGO_PATH}")
-    target_link_libraries(orcacli_core ${TKGEOMALGO_PATH})
-endif()
-
-if(EXISTS "${TKGEOMBASE_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKGeomBase at: ${TKGEOMBASE_PATH}")
-    target_link_libraries(orcacli_core ${TKGEOMBASE_PATH})
-endif()
-
-if(EXISTS "${TKMESH_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKMesh at: ${TKMESH_PATH}")
-    target_link_libraries(orcacli_core ${TKMESH_PATH})
-endif()
-
-if(EXISTS "${TKPRIM_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKPrim at: ${TKPRIM_PATH}")
-    target_link_libraries(orcacli_core ${TKPRIM_PATH})
-endif()
-
-if(EXISTS "${TKG3D_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKG3d at: ${TKG3D_PATH}")
-    target_link_libraries(orcacli_core ${TKG3D_PATH})
-endif()
-
-if(EXISTS "${TKMATH_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKMath at: ${TKMATH_PATH}")
-    target_link_libraries(orcacli_core ${TKMATH_PATH})
-endif()
-
-if(EXISTS "${TKSHHEALING_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKShHealing at: ${TKSHHEALING_PATH}")
-    target_link_libraries(orcacli_core ${TKSHHEALING_PATH})
-endif()
-
-if(EXISTS "${TKG2D_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKG2d at: ${TKG2D_PATH}")
-    target_link_libraries(orcacli_core ${TKG2D_PATH})
-endif()
-
-if(EXISTS "${TKHLR_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKHLR at: ${TKHLR_PATH}")
-    target_link_libraries(orcacli_core ${TKHLR_PATH})
-endif()
-
-if(EXISTS "${BOOST_LOCALE_PATH2}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found boost_locale at: ${BOOST_LOCALE_PATH2}")
-    target_link_libraries(orcacli_core ${BOOST_LOCALE_PATH2})
-elseif(EXISTS "${BOOST_LOCALE_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found boost_locale at: ${BOOST_LOCALE_PATH}")
-    target_link_libraries(orcacli_core ${BOOST_LOCALE_PATH})
-endif()
-
-if(EXISTS "${BOOST_NOWIDE_PATH2}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found boost_nowide at: ${BOOST_NOWIDE_PATH2}")
-    target_link_libraries(orcacli_core ${BOOST_NOWIDE_PATH2})
-elseif(EXISTS "${BOOST_NOWIDE_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found boost_nowide at: ${BOOST_NOWIDE_PATH}")
-    target_link_libraries(orcacli_core ${BOOST_NOWIDE_PATH})
-endif()
-
-if(EXISTS "${TKCDF_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKCDF at: ${TKCDF_PATH}")
-    target_link_libraries(orcacli_core ${TKCDF_PATH})
-endif()
-
-if(EXISTS "${TKXDESTEP_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKXDESTEP at: ${TKXDESTEP_PATH}")
-    target_link_libraries(orcacli_core ${TKXDESTEP_PATH})
-endif()
-
-if(EXISTS "${TKXMLXCAF_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKXmlXCAF at: ${TKXMLXCAF_PATH}")
-    target_link_libraries(orcacli_core ${TKXMLXCAF_PATH})
-endif()
-
-if(EXISTS "${TKBINXCAF_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKBinXCAF at: ${TKBINXCAF_PATH}")
-    target_link_libraries(orcacli_core ${TKBINXCAF_PATH})
-endif()
-
-if(EXISTS "${TKVCAF_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKVCAF at: ${TKVCAF_PATH}")
-    target_link_libraries(orcacli_core ${TKVCAF_PATH})
-endif()
-
 if(ENABLE_LIBSLIC3R)
+    foreach(_occt_mod IN LISTS _OCCT_MODULES)
+        set(_occt_found "")
+        foreach(_occt_dir IN LISTS _OCCT_LIB_DIRS)
+            foreach(_occt_name IN ITEMS "lib${_occt_mod}.a" "${_occt_mod}.lib")
+                if(EXISTS "${_occt_dir}/${_occt_name}")
+                    set(_occt_found "${_occt_dir}/${_occt_name}")
+                    break()
+                endif()
+            endforeach()
+            if(_occt_found)
+                break()
+            endif()
+        endforeach()
+        if(_occt_found)
+            message(STATUS "Found ${_occt_mod} at: ${_occt_found}")
+            target_link_libraries(orcacli_core "${_occt_found}")
+        endif()
+    endforeach()
+
     if(EXISTS "${QHULLCPP_PATH2}")
         message(STATUS "Found qhullcpp at: ${QHULLCPP_PATH2}")
         target_link_libraries(orcacli_core ${QHULLCPP_PATH2})
@@ -1010,10 +996,7 @@ if(ENABLE_LIBSLIC3R)
         message(STATUS "Found qhullcpp at: ${QHULLCPP_PATH}")
         target_link_libraries(orcacli_core ${QHULLCPP_PATH})
     endif()
-endif()
 
-
-if(ENABLE_LIBSLIC3R)
     if(EXISTS "${LIBQHULL_PATH2}")
         message(STATUS "Found qhullstatic_r at: ${LIBQHULL_PATH2}")
         target_link_libraries(orcacli_core ${LIBQHULL_PATH2})
@@ -1021,64 +1004,7 @@ if(ENABLE_LIBSLIC3R)
         message(STATUS "Found qhullstatic_r at: ${LIBQHULL_PATH}")
         target_link_libraries(orcacli_core ${LIBQHULL_PATH})
     endif()
-endif()
 
-if(EXISTS "${TKXSBASE_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKXSBase at: ${TKXSBASE_PATH}")
-    target_link_libraries(orcacli_core ${TKXSBASE_PATH})
-endif()
-
-if(EXISTS "${TKBIN_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKBin at: ${TKBIN_PATH}")
-    target_link_libraries(orcacli_core ${TKBIN_PATH})
-endif()
-
-if(EXISTS "${TKBOOL_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKBool at: ${TKBOOL_PATH}")
-    target_link_libraries(orcacli_core ${TKBOOL_PATH})
-endif()
-
-if(EXISTS "${TKIGES_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKIGES at: ${TKIGES_PATH}")
-    target_link_libraries(orcacli_core ${TKIGES_PATH})
-endif()
-
-if(EXISTS "${TKSTEP209_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKSTEP209 at: ${TKSTEP209_PATH}")
-    target_link_libraries(orcacli_core ${TKSTEP209_PATH})
-endif()
-
-if(EXISTS "${TKSTEPATTR_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKSTEPAttr at: ${TKSTEPATTR_PATH}")
-    target_link_libraries(orcacli_core ${TKSTEPATTR_PATH})
-endif()
-
-if(EXISTS "${TKSTL_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKSTL at: ${TKSTL_PATH}")
-    target_link_libraries(orcacli_core ${TKSTL_PATH})
-endif()
-
-if(EXISTS "${TKRWMESH_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKRWMesh at: ${TKRWMESH_PATH}")
-    target_link_libraries(orcacli_core ${TKRWMESH_PATH})
-endif()
-
-if(EXISTS "${TKVRML_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKVRML at: ${TKVRML_PATH}")
-    target_link_libraries(orcacli_core ${TKVRML_PATH})
-endif()
-
-if(EXISTS "${TKXDEIGES_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKXDEIGES at: ${TKXDEIGES_PATH}")
-    target_link_libraries(orcacli_core ${TKXDEIGES_PATH})
-endif()
-
-if(EXISTS "${TKXML_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found TKXml at: ${TKXML_PATH}")
-    target_link_libraries(orcacli_core ${TKXML_PATH})
-endif()
-
-if(ENABLE_LIBSLIC3R)
     if(EXISTS "${ADMESH_PATH2}")
         message(STATUS "Found admesh at: ${ADMESH_PATH2}")
         target_link_libraries(orcacli_core ${ADMESH_PATH2})
@@ -1086,29 +1012,40 @@ if(ENABLE_LIBSLIC3R)
         message(STATUS "Found admesh at: ${ADMESH_PATH}")
         target_link_libraries(orcacli_core ${ADMESH_PATH})
     endif()
-endif()
 
-if(EXISTS "${FREETYPE_PATH}" AND ENABLE_LIBSLIC3R)
-    message(STATUS "Found freetype at: ${FREETYPE_PATH}")
-    target_link_libraries(orcacli_core ${FREETYPE_PATH})
+    if(EXISTS "${FREETYPE_PATH}")
+        message(STATUS "Found freetype at: ${FREETYPE_PATH}")
+        target_link_libraries(orcacli_core ${FREETYPE_PATH})
+    endif()
 endif()
 
 # Close the linker group started before OCCT libs
-if(ENABLE_LIBSLIC3R AND NOT APPLE)
+if(ENABLE_LIBSLIC3R AND NOT APPLE AND NOT WIN32)
     target_link_libraries(orcacli_core -Wl,--end-group)
 endif()
 
-# Link system libraries for XML and crypto
+# Link XML and crypto libraries
 if(ENABLE_LIBSLIC3R)
-    find_library(EXPAT_LIB expat)
-    if(EXPAT_LIB)
-        message(STATUS "Found system expat at: ${EXPAT_LIB}")
-        target_link_libraries(orcacli_core ${EXPAT_LIB})
+    set(_DEPS_EXPAT "")
+    foreach(_expat_name IN ITEMS "libexpat.a" "expat.lib" "libexpatMT.lib" "libexpatMD.lib" "libexpat.lib")
+        if(EXISTS "${ORCASLICER_DEPS_LIBDIR}/${_expat_name}")
+            set(_DEPS_EXPAT "${ORCASLICER_DEPS_LIBDIR}/${_expat_name}")
+            break()
+        endif()
+    endforeach()
+    if(_DEPS_EXPAT)
+        message(STATUS "Found deps expat at: ${_DEPS_EXPAT}")
+        target_link_libraries(orcacli_core "${_DEPS_EXPAT}")
+    else()
+        find_library(EXPAT_LIB expat)
+        if(EXPAT_LIB)
+            message(STATUS "Found system expat at: ${EXPAT_LIB}")
+            target_link_libraries(orcacli_core ${EXPAT_LIB})
+        endif()
     endif()
 
-    # On macOS: link against Homebrew OpenSSL's libcrypto (MD5 used by libslic3r)
+    # Link against OpenSSL libcrypto (MD5 used by libslic3r)
     if(APPLE)
-        # Clear cache to avoid picking up previously found (bad) libcrypto from deps
         unset(CRYPTO_LIB CACHE)
         find_library(CRYPTO_LIB
             NAMES crypto libcrypto
@@ -1117,6 +1054,8 @@ if(ENABLE_LIBSLIC3R)
                 /opt/homebrew/opt/openssl@1.1/lib
                 /usr/local/opt/openssl@3/lib
                 /usr/local/opt/openssl@1.1/lib
+                "$ENV{HOME}/.local/lib/brew/opt/openssl@3/lib"
+                "${ORCASLICER_DEPS_LIBDIR}"
             NO_DEFAULT_PATH)
         if(CRYPTO_LIB)
             message(STATUS "Using OpenSSL crypto at: ${CRYPTO_LIB}")
@@ -1124,12 +1063,29 @@ if(ENABLE_LIBSLIC3R)
         else()
             message(FATAL_ERROR "OpenSSL libcrypto not found on macOS. Please `brew install openssl@3`.")
         endif()
+    elseif(WIN32)
+        find_package(OpenSSL CONFIG QUIET PATHS "${ORCASLICER_DEPS_PREFIX}" NO_DEFAULT_PATH)
+        if(TARGET OpenSSL::Crypto)
+            message(STATUS "Found OpenSSL::Crypto config target")
+            target_link_libraries(orcacli_core OpenSSL::Crypto)
+        else()
+            find_library(CRYPTO_LIB
+                NAMES libcrypto libcrypto_static crypto
+                PATHS "${ORCASLICER_DEPS_LIBDIR}"
+                NO_DEFAULT_PATH)
+            if(CRYPTO_LIB)
+                message(STATUS "Found Windows crypto at: ${CRYPTO_LIB}")
+                target_link_libraries(orcacli_core "${CRYPTO_LIB}")
+            endif()
+        endif()
     else()
-        # Link system crypto library for MD5 (non-Apple)
         find_library(CRYPTO_LIB crypto)
         if(CRYPTO_LIB)
             message(STATUS "Found system crypto at: ${CRYPTO_LIB}")
             target_link_libraries(orcacli_core ${CRYPTO_LIB})
+        elseif(EXISTS "${ORCASLICER_DEPS_LIBDIR}/libcrypto.a")
+            message(STATUS "Found deps crypto at: ${ORCASLICER_DEPS_LIBDIR}/libcrypto.a")
+            target_link_libraries(orcacli_core "${ORCASLICER_DEPS_LIBDIR}/libcrypto.a")
         endif()
     endif()
 endif()
@@ -1167,13 +1123,19 @@ endif()
 if(APPLE)
     find_library(FOUNDATION Foundation REQUIRED)
     find_library(MODELIO ModelIO REQUIRED)
-    target_link_libraries(orcacli_core ${FOUNDATION} ${MODELIO})
+    find_library(APPKIT AppKit REQUIRED)
+    target_link_libraries(orcacli_core ${FOUNDATION} ${MODELIO} ${APPKIT})
     target_link_libraries(orcacli_core "-liconv -framework IOKit" "-framework CoreFoundation" -lc++)
 elseif(UNIX AND NOT APPLE)
     target_link_libraries(orcacli_core ${CMAKE_DL_LIBS})
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(FONTCONFIG REQUIRED fontconfig)
     target_link_libraries(orcacli_core ${FONTCONFIG_LIBRARIES})
+elseif(WIN32)
+    target_link_libraries(orcacli_core
+        Psapi.lib bcrypt.lib Crypt32.lib Ws2_32.lib
+        Shlwapi.lib Shell32.lib Ole32.lib User32.lib Gdi32.lib Advapi32.lib Comctl32.lib
+    )
 endif()
 
 # Set include directories for core library
@@ -1192,19 +1154,25 @@ endif()
 # Compiler definitions
 target_compile_definitions(orcacli_core PRIVATE
     SLIC3R_VERSION="1.0.0"  # Default version
+    USE_TBB
+    TBB_USE_CAPTURED_EXCEPTION=0
+    CGAL_LINKED_WITH_TBB
 )
 
 # Windows-specific definitions
 if(WIN32)
-    # _USE_MATH_DEFINES must be defined before <cmath> is included for M_PI to be available
-    target_compile_definitions(orcacli_core PRIVATE _USE_MATH_DEFINES)
-    # Suppress CRT security warnings for sscanf, sprintf, etc.
-    target_compile_definitions(orcacli_core PRIVATE _CRT_SECURE_NO_WARNINGS)
-endif()
-
-# Add Boost definitions if found
-if(Boost_FOUND)
-    target_compile_definitions(orcacli_core PRIVATE BOOST_LOG_DYN_LINK)
+    target_compile_definitions(orcacli_core PRIVATE
+        _USE_MATH_DEFINES
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+        _CRT_SECURE_NO_WARNINGS
+        _SCL_SECURE_NO_WARNINGS
+        XML_STATIC
+        _SILENCE_CXX17_ADAPTOR_TYPEDEFS_DEPRECATION_WARNING
+        BOOST_ALL_NO_LIB
+        BOOST_USE_WINAPI_VERSION=0x602
+        BOOST_SYSTEM_USE_UTF8
+    )
 endif()
 
 
@@ -1212,6 +1180,25 @@ endif()
 add_library(orcacli_engine SHARED
     engine/EngineAPI.cpp
 )
+
+if(MSVC)
+    target_compile_options(orcacli_engine PRIVATE
+        /bigobj /EHsc /utf-8 /wd4244 /wd4267 /wd4018 /wd4305
+        $<$<NOT:$<CXX_COMPILER_ID:Clang>>:/Zc:lambda>
+    )
+endif()
+if(WIN32)
+    target_compile_definitions(orcacli_engine PRIVATE
+        ORCACLI_ENGINE_EXPORTS
+        _USE_MATH_DEFINES
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+        _CRT_SECURE_NO_WARNINGS
+        _SCL_SECURE_NO_WARNINGS
+        _SILENCE_CXX17_ADAPTOR_TYPEDEFS_DEPRECATION_WARNING
+        BOOST_ALL_NO_LIB
+    )
+endif()
 
 # Link the core into the engine
 target_link_libraries(orcacli_engine PRIVATE orcacli_core)
@@ -1227,7 +1214,12 @@ endif()
 
 
 # Define version string for the engine API (consumed by Node addon)
-target_compile_definitions(orcacli_engine PRIVATE ORCACLI_VERSION_STRING=\"${PROJECT_VERSION}\")
+if(PROJECT_VERSION)
+    set(_ORCACLI_VER "${PROJECT_VERSION}")
+else()
+    set(_ORCACLI_VER "2.5.2")
+endif()
+target_compile_definitions(orcacli_engine PRIVATE ORCACLI_VERSION_STRING=\"${_ORCACLI_VER}\")
 
 # On macOS, produce liborcacli_engine.dylib under build/src by default
 set_target_properties(orcacli_engine PROPERTIES
@@ -1239,6 +1231,46 @@ add_custom_command(TARGET orcacli_engine POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bindings/node"
     COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:orcacli_engine>" "${CMAKE_BINARY_DIR}/bindings/node"
 )
+if(CMAKE_CONFIGURATION_TYPES)
+    add_custom_command(TARGET orcacli_engine POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bindings/node/$<CONFIG>"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:orcacli_engine>" "${CMAKE_BINARY_DIR}/bindings/node/$<CONFIG>"
+    )
+endif()
+
+if(WIN32 AND ENABLE_LIBSLIC3R)
+    set(_WIN_RUNTIME_DLLS "")
+    foreach(_dll IN ITEMS
+        "${ORCASLICER_DEPS_PREFIX}/bin/libgmp-10.dll"
+        "${ORCASLICER_DEPS_PREFIX}/bin/libmpfr-4.dll"
+    )
+        if(EXISTS "${_dll}")
+            list(APPEND _WIN_RUNTIME_DLLS "${_dll}")
+        endif()
+    endforeach()
+    foreach(_occt_mod IN LISTS _OCCT_MODULES)
+        foreach(_occt_bin_dir IN ITEMS
+            "${ORCASLICER_DEPS_PREFIX}/bin/occt"
+            "${ORCASLICER_DEPS_PREFIX}/bin"
+        )
+            if(EXISTS "${_occt_bin_dir}/${_occt_mod}.dll")
+                list(APPEND _WIN_RUNTIME_DLLS "${_occt_bin_dir}/${_occt_mod}.dll")
+                break()
+            endif()
+        endforeach()
+    endforeach()
+    if(_WIN_RUNTIME_DLLS)
+        add_custom_command(TARGET orcacli_engine POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_WIN_RUNTIME_DLLS} "$<TARGET_FILE_DIR:orcacli_engine>"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_WIN_RUNTIME_DLLS} "${CMAKE_BINARY_DIR}/bindings/node"
+        )
+        if(CMAKE_CONFIGURATION_TYPES)
+            add_custom_command(TARGET orcacli_engine POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_WIN_RUNTIME_DLLS} "${CMAKE_BINARY_DIR}/bindings/node/$<CONFIG>"
+            )
+        endif()
+    endif()
+endif()
 
 # When building from OrcaSlicerAddon root (via build.sh), also copy to the bindings/node subdir
 # that cmake-js uses when npm run build is invoked. This ensures the addon always loads the latest engine.

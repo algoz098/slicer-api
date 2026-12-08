@@ -2,6 +2,11 @@ name: Node addon prebuilds (amd64)
 
 on:
   workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Force rebuild even if prebuild artifact already exists'
+        type: boolean
+        default: false
   push:
     branches: [ main ]
   pull_request:
@@ -26,7 +31,7 @@ jobs:
       - name: Setup Node.js (for version detection)
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
 
       - name: Set ORCASLICER_SUFFIX from VERSION_SUFFIX
         run: echo "ORCASLICER_SUFFIX=$(cat VERSION_SUFFIX)" >> $GITHUB_ENV
@@ -52,6 +57,7 @@ jobs:
           echo "version=$VER" >> $GITHUB_OUTPUT
 
       - name: Try download existing prebuild (linux, versioned)
+        if: ${{ !inputs.force_rebuild }}
         uses: dawidd6/action-download-artifact@v6
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -136,6 +142,11 @@ jobs:
         id: check_prebuilt
         shell: bash
         run: |
+          if [ "${{ inputs.force_rebuild }}" = "true" ]; then
+            echo "[gate] force_rebuild=true; triggering build"
+            echo "found=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
           DEST="OrcaSlicerAddon/bindings/node/prebuilds"
           ROOT="prebuild-linux"
           echo "[gate] DEST=$DEST ROOT=$ROOT"
@@ -232,6 +243,23 @@ jobs:
       actions: read
 
     steps:
+      - name: Free disk space (Windows)
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
+          $toRemove = @(
+            'C:\Android',
+            'C:\hostedtoolcache\windows\CodeQL',
+            'C:\ProgramData\chocolatey\cache'
+          )
+          foreach ($p in $toRemove) {
+            if (Test-Path $p) {
+              Write-Host "Removing $p..."
+              Remove-Item -Path $p -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
+
       - name: Checkout (with submodules + LFS)
         uses: actions/checkout@v4
         with:
@@ -241,7 +269,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
 
       - name: Ensure Git LFS objects are present
         run: |
@@ -251,17 +279,21 @@ jobs:
 
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x64
 
-      - name: Install Strawberry Perl (required by OpenSSL build on Windows)
-        shell: pwsh
-        run: choco install strawberryperl -y
-
-
-      - name: Ensure Strawberry Perl in PATH (global)
+      - name: Ensure Strawberry Perl (required by OpenSSL build on Windows)
         shell: pwsh
         run: |
           $perlBin = "C:\Strawberry\perl\bin"
-          if (Test-Path $perlBin) { $perlBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+          if (-not (Test-Path (Join-Path $perlBin "perl.exe"))) {
+            choco install strawberryperl -y --no-progress
+          }
+          if (-not (Test-Path (Join-Path $perlBin "perl.exe"))) {
+            throw "Strawberry Perl not found at $perlBin"
+          }
+          $perlBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$perlBin;$env:PATH"
           perl -v
 
       - name: Setup MSVC Developer Command Prompt (nmake/cl)
@@ -283,7 +315,7 @@ jobs:
         id: orca_sha
         shell: bash
         run: |
-          ORCA_SHA=$(git submodule status OrcaSlicer | awk '{print $1}' | tr -d '+-')
+          ORCA_SHA=$(git rev-parse HEAD:OrcaSlicer 2>/dev/null || git -C OrcaSlicer rev-parse HEAD)
           echo "sha=$ORCA_SHA" >> $GITHUB_OUTPUT
           echo "OrcaSlicer SHA: $ORCA_SHA"
 
@@ -291,18 +323,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: OrcaSlicer/deps/DL_CACHE
-          key: windows-x64-orca-dlcache-${{ steps.orca_sha.outputs.sha }}
+          key: v2-windows-x64-orca-dlcache-${{ steps.orca_sha.outputs.sha }}
           restore-keys: |
-            windows-x64-orca-dlcache-
+            v2-windows-x64-orca-dlcache-
 
       - name: Cache Orca deps build - Windows
         id: cache_deps
         uses: actions/cache@v4
         with:
           path: OrcaSlicer/deps/build/x64/OrcaSlicer_dep
-          key: windows-x64-orca-deps-${{ steps.orca_sha.outputs.sha }}
-          restore-keys: |
-            windows-x64-orca-deps-
+          key: v2-windows-x64-orca-deps-${{ steps.orca_sha.outputs.sha }}
 
       - name: Cache Orca build outputs - Windows
         id: cache_build
@@ -310,10 +340,7 @@ jobs:
         with:
           path: |
             OrcaSlicer/build/x64
-          key: windows-x64-orca-build-${{ steps.orca_sha.outputs.sha }}-${{ hashFiles('OrcaSlicerAddon/**/*.cpp', 'OrcaSlicerAddon/**/*.h', 'OrcaSlicerAddon/**/CMakeLists.txt') }}
-          restore-keys: |
-            windows-x64-orca-build-${{ steps.orca_sha.outputs.sha }}-
-            windows-x64-orca-build-
+          key: v2-windows-x64-orca-build-${{ steps.orca_sha.outputs.sha }}
 
       - name: Read addon package version
         id: pkg
@@ -324,6 +351,7 @@ jobs:
 
 
       - name: Find repo-wide prebuild artifact by name+version (windows)
+        if: ${{ !inputs.force_rebuild }}
         id: find_repo_prebuild_win
         uses: actions/github-script@v7
         env:
@@ -360,7 +388,7 @@ jobs:
             }
 
       - name: Download repo-wide prebuild by name+version (windows)
-        if: steps.find_repo_prebuild_win.outputs.run_id != ''
+        if: ${{ !inputs.force_rebuild && steps.find_repo_prebuild_win.outputs.run_id != '' }}
         uses: dawidd6/action-download-artifact@v6
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -370,23 +398,12 @@ jobs:
           if_no_artifact_found: ignore
 
       - name: Try download existing prebuild (windows, versioned)
+        if: ${{ !inputs.force_rebuild }}
         uses: dawidd6/action-download-artifact@v6
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           workflow: node-addon-prebuilds-amd64.yml
-          workflow_conclusion: ""
-          name: prebuild-windows-${{ steps.pkg.outputs.version }}
-          path: prebuild-windows-${{ steps.pkg.outputs.version }}
-          search_artifacts: true
-          if_no_artifact_found: ignore
-
-
-      - name: Try fallback download legacy prebuild (windows, versioned)
-        uses: dawidd6/action-download-artifact@v6
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          workflow: node-addon-prebuilds-amd64.yml
-          workflow_conclusion: ""
+          workflow_conclusion: success
           name: prebuild-windows-${{ steps.pkg.outputs.version }}
           path: prebuild-windows-${{ steps.pkg.outputs.version }}
           search_artifacts: true
@@ -456,6 +473,11 @@ jobs:
         id: check_prebuilt
         shell: bash
         run: |
+          if [ "${{ inputs.force_rebuild }}" = "true" ]; then
+            echo "[win-check] force_rebuild=true; triggering build"
+            echo "found=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
           DEST="OrcaSlicerAddon/bindings/node/prebuilds"
           WIN_PREBUILD_DIR="$DEST/win32-x64"
           ROOT="prebuild-windows-${{ steps.pkg.outputs.version }}"
@@ -478,20 +500,26 @@ jobs:
             tar -xf "$f" -C "$dest" 2>/dev/null || tar -xzf "$f" -C "$dest" 2>/dev/null || { command -v unzip >/dev/null 2>&1 && unzip -o "$f" -d "$dest" >/dev/null; } || true
           ' sh {} \; 2>/dev/null || true
 
-          # 1) Check if Windows-specific prebuild directory exists and has .node files
-          if [ -d "$WIN_PREBUILD_DIR" ] && [ -n "$(find "$WIN_PREBUILD_DIR" -maxdepth 1 -name "*.node" -print -quit 2>/dev/null)" ]; then
-            echo "[win-check] Found Windows prebuilds in $WIN_PREBUILD_DIR"
+          has_complete_win_prebuild() {
+            local dir="$1"
+            [ -d "$dir" ] && \
+              [ -f "$dir/orcaslicer_node.node" ] && \
+              { [ -f "$dir/orcacli_engine.dll" ] || [ -f "$dir/liborcacli_engine.dll" ]; }
+          }
+
+          # 1) Check if Windows-specific prebuild directory exists and has both .node and engine DLL
+          if has_complete_win_prebuild "$WIN_PREBUILD_DIR"; then
+            echo "[win-check] Found complete Windows prebuilds in $WIN_PREBUILD_DIR"
             ls -la "$WIN_PREBUILD_DIR"
             echo "found=true" >> $GITHUB_OUTPUT
           else
-            echo "[win-check] No Windows prebuilds found in $WIN_PREBUILD_DIR"
+            echo "[win-check] No complete Windows prebuilds found in $WIN_PREBUILD_DIR"
             # 2) Search for Windows-specific prebuilds in downloaded artifacts
-            # Look for win32-x64 directory or .node files that might be Windows prebuilds
             CANDS=$(find . -maxdepth 12 -type d \( -name "win32-x64" -o -name "win32" \) ! -path "./$DEST/*" -print 2>/dev/null || true)
             SRC=""
             while IFS= read -r d; do
               [ -n "$d" ] || continue
-              if [ -n "$(find "$d" -maxdepth 1 -name "*.node" -print -quit 2>/dev/null)" ]; then
+              if has_complete_win_prebuild "$d"; then
                 SRC="$d"
                 echo "[win-check] Found Windows prebuild candidate: $SRC"
                 break
@@ -505,89 +533,16 @@ jobs:
               cp -R "$SRC"/* "$WIN_PREBUILD_DIR"/ || true
             fi
 
-            # 4) Final decision: check specifically for Windows prebuilds
-            if [ -d "$WIN_PREBUILD_DIR" ] && [ -n "$(find "$WIN_PREBUILD_DIR" -maxdepth 1 -name "*.node" -print -quit 2>/dev/null)" ]; then
+            # 4) Final decision: check specifically for Windows prebuilds (.node + engine DLL)
+            if has_complete_win_prebuild "$WIN_PREBUILD_DIR"; then
               echo "[win-check] Windows prebuilds confirmed in $WIN_PREBUILD_DIR"
               ls -la "$WIN_PREBUILD_DIR"
               echo "found=true" >> $GITHUB_OUTPUT
             else
-              echo "[win-check] No Windows prebuilds found after search"
+              echo "[win-check] No complete Windows prebuilds found after search"
               echo "found=false" >> $GITHUB_OUTPUT
             fi
           fi
-
-      - name: Find repo-wide Orca CLI artifact (Windows)
-        if: steps.check_prebuilt.outputs.found == 'false'
-        id: find_repo_orcawin
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const perPage = 100;
-            let page = 1;
-            let best = null;
-            while (true) {
-              const { data } = await github.rest.actions.listArtifactsForRepo({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                per_page: perPage,
-                page,
-              });
-              const artifacts = data.artifacts || [];
-              if (artifacts.length === 0) break;
-              for (const a of artifacts) {
-                if (!a.expired && a.name === 'orcaslicer-cli-Windows') {
-                  if (!best || new Date(a.created_at) > new Date(best.created_at)) best = a;
-                }
-              }
-              if (artifacts.length < perPage) break;
-              page++;
-            }
-            core.setOutput('run_id', best && best.workflow_run ? String(best.workflow_run.id) : '');
-            core.setOutput('artifact_name', best ? best.name : '');
-
-      - name: Download repo-wide Orca CLI (Windows)
-        if: steps.check_prebuilt.outputs.found == 'false' && steps.find_repo_orcawin.outputs.run_id != ''
-        uses: dawidd6/action-download-artifact@v6
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          run_id: ${{ steps.find_repo_orcawin.outputs.run_id }}
-          name: ${{ steps.find_repo_orcawin.outputs.artifact_name }}
-          path: orca-cli-windows
-          if_no_artifact_found: ignore
-
-      - name: Materialize Orca CLI artifact into OrcaSlicer
-        if: steps.check_prebuilt.outputs.found == 'false' && steps.find_repo_orcawin.outputs.run_id != ''
-        shell: bash
-        run: |
-          echo "Contents of downloaded Orca CLI artifact (orcaslicer-cli-Windows):"
-          ls -laR orca-cli-windows || true
-          # Extract any nested archives first
-          find orca-cli-windows -maxdepth 4 -type f \( -iname "*.zip" -o -iname "*.tar" -o -iname "*.tar.gz" -o -iname "*.tgz" \) -print -exec sh -c '
-            f="$1"; dest="$(dirname "$1")"; echo "[cli] Extracting $f into $dest...";
-            tar -xf "$f" -C "$dest" 2>/dev/null || tar -xzf "$f" -C "$dest" 2>/dev/null || { command -v unzip >/dev/null 2>&1 && unzip -o "$f" -d "$dest" >/dev/null; } || true
-          ' sh {} \; 2>/dev/null || true
-
-          mkdir -p OrcaSlicer
-          if [ -d "orca-cli-windows/OrcaSlicer/build" ] || [ -d "orca-cli-windows/OrcaSlicer/deps/build" ]; then
-            cp -R orca-cli-windows/OrcaSlicer/* OrcaSlicer/
-          else
-            CAND=$(find orca-cli-windows -type d -name OrcaSlicer -print -quit 2>/dev/null || true)
-            if [ -n "$CAND" ]; then
-              cp -R "$CAND"/* OrcaSlicer/
-            else
-              BUILD_DIR=$(find orca-cli-windows -type d -name build -print -quit 2>/dev/null || true)
-              if [ -n "$BUILD_DIR" ]; then
-                PARENT="$(dirname "$BUILD_DIR")"
-                echo "[cli] Found build dir at $BUILD_DIR; copying parent $PARENT into OrcaSlicer/"
-                cp -R "$PARENT"/* OrcaSlicer/
-              else
-                echo "[cli] No structured build dirs found; copying all contents into OrcaSlicer/"
-                cp -R orca-cli-windows/* OrcaSlicer/ || true
-              fi
-            fi
-          fi
-          echo "Listing OrcaSlicer after CLI materialization:"
-          ls -laR OrcaSlicer || true
 
       - name: Try download cached Orca build from previous successful run
         if: steps.check_prebuilt.outputs.found == 'false'
@@ -595,8 +550,8 @@ jobs:
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           workflow: node-addon-prebuilds-amd64.yml
-          workflow_conclusion: ""
-          name: orca-build-windows
+          workflow_conclusion: success
+          name: orca-build-windows-${{ steps.orca_sha.outputs.sha }}
           path: orca-build-windows
           search_artifacts: true
           if_no_artifact_found: ignore
@@ -605,118 +560,133 @@ jobs:
         if: steps.check_prebuilt.outputs.found == 'false'
         shell: bash
         run: |
-          echo "Contents of downloaded Windows cache artifact (orca-build-windows):"
-          ls -laR orca-build-windows || true
+          if [ ! -d "orca-build-windows" ] || [ -z "$(ls -A orca-build-windows 2>/dev/null || true)" ]; then
+            echo "No downloaded orca-build-windows-${{ steps.orca_sha.outputs.sha }} artifact."
+            exit 0
+          fi
 
-          # The artifact should contain OrcaSlicer/build/** and OrcaSlicer/deps/build/**
-          # Copy directly if the structure is correct
+          # The artifact should contain OrcaSlicer/build/x64/** and OrcaSlicer/deps/build/x64/OrcaSlicer_dep/**
           if [ -d "orca-build-windows/OrcaSlicer/build" ] || [ -d "orca-build-windows/OrcaSlicer/deps/build" ]; then
             echo "Found correct structure in artifact, copying..."
             mkdir -p OrcaSlicer
             cp -R orca-build-windows/OrcaSlicer/* OrcaSlicer/ 2>/dev/null || true
           else
-            # Try to find the OrcaSlicer directory anywhere in the artifact
             ORCA_DIR=$(find orca-build-windows -type d -name OrcaSlicer -print -quit 2>/dev/null || true)
             if [ -n "$ORCA_DIR" ]; then
               echo "Found OrcaSlicer directory at: $ORCA_DIR"
               mkdir -p OrcaSlicer
               cp -R "$ORCA_DIR"/* OrcaSlicer/ 2>/dev/null || true
             else
-              echo "No OrcaSlicer directory found in artifact, trying to find build directories..."
-              # Look for build and deps/build directories directly
-              BUILD_DIR=$(find orca-build-windows -type d -path "*/build" -not -path "*/deps/build" -print -quit 2>/dev/null || true)
-              DEPS_BUILD_DIR=$(find orca-build-windows -type d -path "*/deps/build" -print -quit 2>/dev/null || true)
+              BUILD_DIR=$(find orca-build-windows -type d -path "*/build/x64" -print -quit 2>/dev/null || true)
+              DEPS_BUILD_DIR=$(find orca-build-windows -type d -path "*/deps/build/x64/OrcaSlicer_dep" -print -quit 2>/dev/null || true)
 
               mkdir -p OrcaSlicer
               if [ -n "$BUILD_DIR" ]; then
-                echo "Found build directory at: $BUILD_DIR"
-                mkdir -p OrcaSlicer/build
-                cp -R "$BUILD_DIR"/* OrcaSlicer/build/ 2>/dev/null || true
+                echo "Found build/x64 directory at: $BUILD_DIR"
+                mkdir -p OrcaSlicer/build/x64
+                cp -R "$BUILD_DIR"/* OrcaSlicer/build/x64/ 2>/dev/null || true
               fi
               if [ -n "$DEPS_BUILD_DIR" ]; then
-                echo "Found deps/build directory at: $DEPS_BUILD_DIR"
-                mkdir -p OrcaSlicer/deps/build
-                cp -R "$DEPS_BUILD_DIR"/* OrcaSlicer/deps/build/ 2>/dev/null || true
+                echo "Found OrcaSlicer_dep directory at: $DEPS_BUILD_DIR"
+                mkdir -p OrcaSlicer/deps/build/x64/OrcaSlicer_dep
+                cp -R "$DEPS_BUILD_DIR"/* OrcaSlicer/deps/build/x64/OrcaSlicer_dep/ 2>/dev/null || true
               fi
             fi
           fi
-
-          echo "Listing OrcaSlicer after materialization:"
-          ls -laR OrcaSlicer || true
 
       - name: Check if cached Orca build exists
         if: steps.check_prebuilt.outputs.found == 'false'
         id: check_cache
         shell: bash
         run: |
-          # Validate that required libraries actually exist before considering cache valid
+          EXPECTED_SHA="${{ steps.orca_sha.outputs.sha }}"
           LIBSLIC3R_FOUND=false
+          LIBSLIC3R_CGAL_FOUND=false
           SEMVER_FOUND=false
-
-          # Check for libslic3r.lib in x64/Release or x64/RelWithDebInfo (Windows uses x64 subdirectory)
-          if [ -f "OrcaSlicer/build/x64/src/libslic3r/Release/libslic3r.lib" ] || \
-             [ -f "OrcaSlicer/build/x64/src/libslic3r/RelWithDebInfo/libslic3r.lib" ] || \
-             [ -f "OrcaSlicer/build/src/libslic3r/Release/libslic3r.lib" ] || \
-             [ -f "OrcaSlicer/build/src/libslic3r/RelWithDebInfo/libslic3r.lib" ]; then
-            echo "Found libslic3r.lib"
-            LIBSLIC3R_FOUND=true
-          fi
-
-          # Check for semver.lib in x64/Release or x64/RelWithDebInfo
-          if [ -f "OrcaSlicer/build/x64/lib/Release/semver.lib" ] || \
-             [ -f "OrcaSlicer/build/x64/lib/RelWithDebInfo/semver.lib" ] || \
-             [ -f "OrcaSlicer/build/lib/Release/semver.lib" ] || \
-             [ -f "OrcaSlicer/build/lib/RelWithDebInfo/semver.lib" ]; then
-            echo "Found semver.lib"
-            SEMVER_FOUND=true
-          fi
-
-          # Check if deps are built (Windows uses x64/OrcaSlicer_dep path)
+          CLIPPER2_FOUND=false
           DEPS_FOUND=false
-          if [ -d "OrcaSlicer/deps/build/x64/OrcaSlicer_dep" ] && [ -n "$(ls -A "OrcaSlicer/deps/build/x64/OrcaSlicer_dep" 2>/dev/null || true)" ]; then
-            echo "Found OrcaSlicer_dep directory in x64 path"
-            DEPS_FOUND=true
-          elif [ -d "OrcaSlicer/deps/build/OrcaSlicer_dep" ] && [ -n "$(ls -A "OrcaSlicer/deps/build/OrcaSlicer_dep" 2>/dev/null || true)" ]; then
-            echo "Found OrcaSlicer_dep directory in legacy path"
-            DEPS_FOUND=true
+
+          BUILD_SHA_OK=true
+          if [ -f "OrcaSlicer/build/x64/.orca_sha" ]; then
+            ACTUAL_BUILD_SHA=$(tr -d '[:space:]' < "OrcaSlicer/build/x64/.orca_sha")
+            if [ "$ACTUAL_BUILD_SHA" != "$EXPECTED_SHA" ]; then
+              echo "Build cache SHA mismatch: expected $EXPECTED_SHA, got $ACTUAL_BUILD_SHA"
+              BUILD_SHA_OK=false
+            fi
+          elif [ "${{ steps.cache_build.outputs.cache-hit }}" != "true" ]; then
+            echo "Build directory missing .orca_sha marker and cache_build did not hit"
+            BUILD_SHA_OK=false
           fi
 
-          # Also check if actions/cache restored the deps and build
-          if [ "${{ steps.cache_deps.outputs.cache-hit }}" = "true" ]; then
-            echo "actions/cache restored deps from cache"
-            DEPS_FOUND=true
+          DEPS_SHA_OK=true
+          if [ -f "OrcaSlicer/deps/build/x64/OrcaSlicer_dep/.orca_sha" ]; then
+            ACTUAL_DEPS_SHA=$(tr -d '[:space:]' < "OrcaSlicer/deps/build/x64/OrcaSlicer_dep/.orca_sha")
+            if [ "$ACTUAL_DEPS_SHA" != "$EXPECTED_SHA" ]; then
+              echo "Deps cache SHA mismatch: expected $EXPECTED_SHA, got $ACTUAL_DEPS_SHA"
+              DEPS_SHA_OK=false
+            fi
+          elif [ "${{ steps.cache_deps.outputs.cache-hit }}" != "true" ]; then
+            echo "Deps directory missing .orca_sha marker and cache_deps did not hit"
+            DEPS_SHA_OK=false
           fi
-          if [ "${{ steps.cache_build.outputs.cache-hit }}" = "true" ]; then
-            echo "actions/cache restored build from cache"
-            # Re-check for libs since cache was restored
+
+          if [ "$BUILD_SHA_OK" = true ]; then
             if [ -f "OrcaSlicer/build/x64/src/libslic3r/Release/libslic3r.lib" ] || \
                [ -f "OrcaSlicer/build/x64/src/libslic3r/RelWithDebInfo/libslic3r.lib" ]; then
+              echo "Found libslic3r.lib"
               LIBSLIC3R_FOUND=true
+            fi
+            if [ -f "OrcaSlicer/build/x64/src/libslic3r/Release/libslic3r_cgal.lib" ] || \
+               [ -f "OrcaSlicer/build/x64/src/libslic3r/RelWithDebInfo/libslic3r_cgal.lib" ]; then
+              echo "Found libslic3r_cgal.lib"
+              LIBSLIC3R_CGAL_FOUND=true
             fi
             if [ -f "OrcaSlicer/build/x64/lib/Release/semver.lib" ] || \
                [ -f "OrcaSlicer/build/x64/lib/RelWithDebInfo/semver.lib" ]; then
+              echo "Found semver.lib"
               SEMVER_FOUND=true
+            fi
+            if [ -f "OrcaSlicer/build/x64/deps_src/clipper2/Release/Clipper2.lib" ] || \
+               [ -f "OrcaSlicer/build/x64/deps_src/clipper2/RelWithDebInfo/Clipper2.lib" ]; then
+              echo "Found Clipper2.lib"
+              CLIPPER2_FOUND=true
             fi
           fi
 
-          # Cache is valid only if we have both required libs AND deps
-          if [ "$LIBSLIC3R_FOUND" = true ] && [ "$SEMVER_FOUND" = true ] && [ "$DEPS_FOUND" = true ]; then
+          DEP_PREFIX="OrcaSlicer/deps/build/x64/OrcaSlicer_dep/usr/local"
+          if [ "$DEPS_SHA_OK" = true ] && \
+             [ -f "$DEP_PREFIX/lib/occt/TKernel.lib" ] && \
+             [ -f "$DEP_PREFIX/bin/occt/TKernel.dll" ] && \
+             [ -f "$DEP_PREFIX/lib/libgmp-10.lib" ] && \
+             [ -f "$DEP_PREFIX/libpython/libs/python312.lib" ]; then
+            echo "Found OrcaSlicer v2.5.2 deps in $DEP_PREFIX"
+            DEPS_FOUND=true
+          fi
+
+          if [ "$DEPS_FOUND" = true ]; then
+            echo "deps_found=true" >> $GITHUB_OUTPUT
+          else
+            echo "deps_found=false" >> $GITHUB_OUTPUT
+          fi
+
+          if [ "$LIBSLIC3R_FOUND" = true ] && [ "$LIBSLIC3R_CGAL_FOUND" = true ] && \
+             [ "$SEMVER_FOUND" = true ] && [ "$CLIPPER2_FOUND" = true ] && [ "$DEPS_FOUND" = true ]; then
             echo "Valid cached Orca build found with all required libraries"
             echo "found=true" >> $GITHUB_OUTPUT
           else
-            echo "Cached build incomplete or missing required libraries:"
-            echo "  libslic3r: $LIBSLIC3R_FOUND"
-            echo "  semver: $SEMVER_FOUND"
-            echo "  deps: $DEPS_FOUND"
-            echo "  cache_deps hit: ${{ steps.cache_deps.outputs.cache-hit }}"
-            echo "  cache_build hit: ${{ steps.cache_build.outputs.cache-hit }}"
-            echo "Contents of OrcaSlicer (if any):"
-            ls -laR OrcaSlicer || true
+            echo "Cached build incomplete or stale; rebuilding missing OrcaSlicer stages:"
+            echo "  build_sha_ok: $BUILD_SHA_OK (cache_build hit: ${{ steps.cache_build.outputs.cache-hit }})"
+            echo "  deps_sha_ok:  $DEPS_SHA_OK (cache_deps hit: ${{ steps.cache_deps.outputs.cache-hit }})"
+            echo "  libslic3r:    $LIBSLIC3R_FOUND"
+            echo "  cgal:         $LIBSLIC3R_CGAL_FOUND"
+            echo "  semver:       $SEMVER_FOUND"
+            echo "  clipper2:     $CLIPPER2_FOUND"
+            echo "  deps:         $DEPS_FOUND"
             echo "found=false" >> $GITHUB_OUTPUT
           fi
 
       - name: Apply Windows CMake path escape fix
-        if: steps.check_prebuilt.outputs.found == 'false' && steps.check_cache.outputs.found == 'false'
+        if: steps.check_prebuilt.outputs.found == 'false' && steps.check_cache.outputs.deps_found == 'false'
         shell: bash
         run: |
           # Apply patch to fix CMake path escape issues on Windows
@@ -727,7 +697,7 @@ jobs:
           }
 
       - name: Clean incomplete ExternalProject source dirs (Windows)
-        if: steps.check_prebuilt.outputs.found == 'false' && steps.check_cache.outputs.found == 'false'
+        if: steps.check_prebuilt.outputs.found == 'false' && steps.check_cache.outputs.deps_found == 'false'
         shell: bash
         run: |
           # Remove ExternalProject source directories that may be incomplete from a failed cache
@@ -750,95 +720,112 @@ jobs:
           fi
 
       - name: Build OrcaSlicer dependencies with CMake
-        if: steps.check_prebuilt.outputs.found == 'false' && steps.check_cache.outputs.found == 'false'
+        if: steps.check_prebuilt.outputs.found == 'false' && steps.check_cache.outputs.deps_found == 'false'
         shell: bash
         run: |
+          WORKSPACE_FWD=$(cygpath -m "$GITHUB_WORKSPACE" 2>/dev/null || echo "${GITHUB_WORKSPACE//\\//}")
           cd OrcaSlicer/deps
           mkdir -p build
           cd build
-          # Ensure Strawberry Perl is used (not MSYS Perl), required by OpenSSL build on Windows
+          # Remove Strawberry MinGW c/bin from PATH (avoid MinGW gcc/gfortran/cmake interference)
+          # while ensuring Strawberry Perl comes first for OpenSSL Configure.
+          PATH=$(echo "$PATH" | tr ':' '\n' | grep -vi '/Strawberry/c/bin' | paste -sd ':' -)
           if [ -d "/c/Strawberry/perl/bin" ]; then
             export PATH="/c/Strawberry/perl/bin:$PATH"
           fi
+          export CMAKE_POLICY_VERSION_MINIMUM=3.5
           echo "[perl] which perl: $(which perl || true)"
-          perl -v || true
-          # Optional: check nmake presence in PATH
+          perl -v
           where.exe nmake 2>/dev/null || echo "[warn] where.exe did not find nmake in PATH"
-          # Convert DESTDIR to forward slashes to avoid CMake escape issues on Windows
-          # (e.g., \a in "slicer-api" being interpreted as an escape sequence)
-          DESTDIR_PATH="${GITHUB_WORKSPACE}/OrcaSlicer/deps/build/x64/OrcaSlicer_dep"
-          DESTDIR_PATH="${DESTDIR_PATH//\\//}"
+          DESTDIR_PATH="${WORKSPACE_FWD}/OrcaSlicer/deps/build/x64/OrcaSlicer_dep"
           echo "Using DESTDIR: $DESTDIR_PATH"
           cmake .. -G "Visual Studio 17 2022" -A x64 -DDESTDIR="$DESTDIR_PATH" -DCMAKE_BUILD_TYPE=Release -DDEP_DEBUG=OFF -DORCA_INCLUDE_DEBUG_INFO=OFF
-          cmake --build . --config Release --target deps -- -m
-          echo "Dependencies built. Listing deps/build:"
-          ls -la || dir
-          echo "Listing x64/OrcaSlicer_dep:"
-          ls -laR x64/OrcaSlicer_dep || dir x64\OrcaSlicer_dep /s || echo "Listing skipped"
-          echo "Listing x64/destdir:"
-          ls -laR x64/destdir || dir x64\destdir /s || echo "Listing skipped"
+          cmake --build . --config Release --target deps
+          echo "${{ steps.orca_sha.outputs.sha }}" > "$DESTDIR_PATH/.orca_sha"
+          # Free disk space before building OrcaSlicer (keep only installed OrcaSlicer_dep)
+          find . -maxdepth 1 -type d \( -name 'dep_*-prefix' -o -name 'dep_python3_externals' -o -name 'CMakeFiles' \) -exec rm -rf {} + || true
+          ls -la x64/OrcaSlicer_dep/usr/local
 
       - name: Build OrcaSlicer with CMake
         if: steps.check_prebuilt.outputs.found == 'false' && steps.check_cache.outputs.found == 'false'
         shell: bash
         run: |
+          WORKSPACE_FWD=$(cygpath -m "$GITHUB_WORKSPACE" 2>/dev/null || echo "${GITHUB_WORKSPACE//\\//}")
+          PATH=$(echo "$PATH" | tr ':' '\n' | grep -vi '/Strawberry/c/bin' | paste -sd ':' -)
+          export CMAKE_POLICY_VERSION_MINIMUM=3.5
           cd OrcaSlicer
           mkdir -p build/x64
           cd build/x64
-          # Convert CMAKE_PREFIX_PATH to forward slashes to avoid CMake escape issues on Windows
-          PREFIX_PATH="${GITHUB_WORKSPACE}/OrcaSlicer/deps/build/x64/OrcaSlicer_dep/usr/local"
-          PREFIX_PATH="${PREFIX_PATH//\\//}"
+          DEP_BUILD_PATH="${WORKSPACE_FWD}/OrcaSlicer/deps/build/x64"
+          PREFIX_PATH="${DEP_BUILD_PATH}/OrcaSlicer_dep/usr/local"
+          echo "Using DEP_BUILD_DIR: $DEP_BUILD_PATH"
           echo "Using CMAKE_PREFIX_PATH: $PREFIX_PATH"
-          cmake ../.. -G "Visual Studio 17 2022" -A x64 -DBBL_RELEASE_TO_PUBLIC=1 -DORCA_TOOLS=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PREFIX_PATH"
-          cmake --build . --config Release --target libslic3r libslic3r_cgal semver -- -m
-          echo "OrcaSlicer libs built. Listing build/src/libslic3r:"
-          ls -laR src/libslic3r || dir src\libslic3r /s
+          cmake ../.. -G "Visual Studio 17 2022" -A x64 -DBBL_RELEASE_TO_PUBLIC=1 -DORCA_TOOLS=OFF -DCMAKE_BUILD_TYPE=Release -DDEP_BUILD_DIR="$DEP_BUILD_PATH" -DCMAKE_PREFIX_PATH="$PREFIX_PATH"
+          cmake --build . --config Release --target libslic3r libslic3r_cgal semver
+          echo "${{ steps.orca_sha.outputs.sha }}" > .orca_sha
+          # Strip heavy intermediate .obj/.pch/.tlog files so cache and artifact fit easily
+          find . -type f \( -name '*.obj' -o -name '*.pch' -o -name '*.ipch' -o -name '*.tlog' -o -name '*.idb' \) -delete || true
+          ls -la src/libslic3r/Release lib/Release
 
       - name: Upload cached Orca build for reuse
         if: steps.check_prebuilt.outputs.found == 'false' && steps.check_cache.outputs.found == 'false'
         uses: actions/upload-artifact@v4
         with:
-          name: orca-build-windows
+          name: orca-build-windows-${{ steps.orca_sha.outputs.sha }}
           path: |
-            OrcaSlicer/build/**
-            OrcaSlicer/deps/build/**
+            OrcaSlicer/build/x64/**
+            OrcaSlicer/deps/build/x64/OrcaSlicer_dep/**
           if-no-files-found: error
           retention-days: 7
 
       - name: Build Node addon prebuilds (win32-x64)
         if: steps.check_prebuilt.outputs.found == 'false'
         shell: bash
-        env:
-          # Force cmake-js to use the same Visual Studio generator used for OrcaSlicer itself
-          CMAKE_GENERATOR: "Visual Studio 17 2022"
-          CMAKE_GENERATOR_PLATFORM: x64
         run: |
+          WORKSPACE_FWD=$(cygpath -m "$GITHUB_WORKSPACE" 2>/dev/null || echo "${GITHUB_WORKSPACE//\\//}")
           cd OrcaSlicerAddon/bindings/node
           npm ci
-          # Compute absolute forward-slash paths for CMake (avoids \a escape issues and relative-path fragility)
-          export ORCA_ROOT="${GITHUB_WORKSPACE//\\//}/OrcaSlicer"
-          export DEPS_PREFIX="${GITHUB_WORKSPACE//\\//}/OrcaSlicer/deps/build/x64/OrcaSlicer_dep/usr/local"
+          export ORCA_ROOT="${WORKSPACE_FWD}/OrcaSlicer"
+          export ORCA_BUILD_DIR="${WORKSPACE_FWD}/OrcaSlicer/build/x64"
+          export DEPS_PREFIX="${WORKSPACE_FWD}/OrcaSlicer/deps/build/x64/OrcaSlicer_dep/usr/local"
+          export CMAKE_PREFIX_PATH="$DEPS_PREFIX"
           echo "ORCA_ROOT: $ORCA_ROOT"
+          echo "ORCA_BUILD_DIR: $ORCA_BUILD_DIR"
           echo "DEPS_PREFIX: $DEPS_PREFIX"
-          node -e "
+          node - <<'EOF'
             (async () => {
-              const { CMake } = require('cmake-js');
-              const cm = new CMake({
+              const { BuildSystem } = require('cmake-js');
+              const bs = new BuildSystem({
                 runtime: 'node',
                 arch: 'x64',
-                CMakeOptions: [
-                  '-DORCACLI_BUILD_NODE_ADDON=ON',
-                  '-DORCACLI_REQUIRE_LIBS=ON',
-                  '-DORCASLICER_ROOT_DIR=' + process.env.ORCA_ROOT,
-                  '-DCMAKE_PREFIX_PATH=' + process.env.DEPS_PREFIX,
-                  '-DCMAKE_BUILD_TYPE=Release',
-                  '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
-                ]
+                generator: 'Visual Studio 17 2022',
+                platform: 'x64',
+                cMakeOptions: {
+                  ORCACLI_BUILD_NODE_ADDON: 'ON',
+                  ORCACLI_REQUIRE_LIBS: 'ON',
+                  ORCASLICER_ROOT_DIR: process.env.ORCA_ROOT,
+                  ORCACLI_LIBSLIC3R_ROOT: process.env.ORCA_BUILD_DIR,
+                  ORCASLICER_ARCH: 'x64',
+                  CMAKE_PREFIX_PATH: process.env.DEPS_PREFIX,
+                  CMAKE_BUILD_TYPE: 'Release',
+                  CMAKE_MSVC_RUNTIME_LIBRARY: 'MultiThreaded$<$<CONFIG:Debug>:Debug>DLL',
+                },
               });
-              await cm.compile();
-            })()
-          "
+              await bs.compile();
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          EOF
           npm run prebuild:stage
+
+      - name: Test staged prebuild (win32-x64)
+        if: steps.check_prebuilt.outputs.found == 'false'
+        working-directory: OrcaSlicerAddon/bindings/node
+        shell: bash
+        env:
+          ORCACLI_PREFER_PREBUILT: "1"
+        run: npm test
 
       - name: List staged prebuilds
         if: steps.check_prebuilt.outputs.found == 'false'

@@ -66,14 +66,15 @@ describe('slicer: A1 slice comparison vs reference (end-to-end)', function () {
   }
 
   function extractGcodeCommands(s: string): string {
-    // O corpo do G-code esta ENTRE HEADER_BLOCK_END e CONFIG_BLOCK_START
-    // (o CONFIG_BLOCK fica no final do arquivo no OrcaSlicer)
     const headerEnd = s.indexOf('; HEADER_BLOCK_END')
     const configStart = s.indexOf('; CONFIG_BLOCK_START')
-    if (headerEnd === -1 || configStart === -1) return ''
-    // Pega o conteudo entre HEADER_BLOCK_END e CONFIG_BLOCK_START
-    const afterHeader = s.slice(headerEnd + '; HEADER_BLOCK_END'.length)
-    const body = afterHeader.slice(0, afterHeader.indexOf('; CONFIG_BLOCK_START'))
+    const configEnd = s.indexOf('; CONFIG_BLOCK_END')
+    if (headerEnd === -1 || configStart === -1 || configEnd === -1) return ''
+    // OrcaSlicer 2.5+ places CONFIG_BLOCK immediately after HEADER_BLOCK, before EXECUTABLE_BLOCK
+    const body =
+      configStart - headerEnd < 1000
+        ? s.slice(configEnd + '; CONFIG_BLOCK_END'.length)
+        : s.slice(headerEnd + '; HEADER_BLOCK_END'.length, configStart)
     return normalizePrintingObjectIds(body.trim())
   }
 
@@ -147,7 +148,7 @@ describe('slicer: A1 slice comparison vs reference (end-to-end)', function () {
     const outHeader = extractHeaderBlock(outGcode)
     assert.ok(outHeader.includes('; HEADER_BLOCK_START'), 'HEADER_BLOCK_START ausente')
     assert.ok(outHeader.includes('; HEADER_BLOCK_END'), 'HEADER_BLOCK_END ausente')
-    assert.ok(/; total layer number: 241/.test(outHeader), 'Total de camadas diferente do esperado (241)')
+    assert.ok(/; total layer number: 240/.test(outHeader), 'Total de camadas diferente do esperado (240)')
     assert.ok(
       /; filament_diameter: 1\.75/.test(outHeader),
       'Diâmetro do filamento diferente do esperado (1.75)'

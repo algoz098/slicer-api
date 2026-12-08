@@ -1,11 +1,13 @@
 #include "Logger.hpp"
 
 #include <cstdlib>
+#include <ctime>
 #include <iostream>
 #include <iomanip>
 #include <chrono>
 #include <sstream>
 #include <mutex>
+#include <atomic>
 #include <map>
 #include <algorithm>
 #include <cctype>
@@ -17,18 +19,18 @@ namespace OrcaSlicerCli {
  */
 class Logger::Impl {
 public:
-    LogLevel min_level = LogLevel::Info;
+    std::atomic<LogLevel> min_level{LogLevel::Info};
     std::ostream* output_stream = &std::cout;
     bool timestamp_enabled = true;
     bool color_enabled = true;
-    std::mutex log_mutex;
+    mutable std::mutex log_mutex;
 
     // ANSI color codes
     static const std::map<LogLevel, std::string> color_codes;
     static const std::string reset_code;
 
     void writeLog(LogLevel level, const std::string& message) {
-        if (level < min_level) {
+        if (level < min_level.load(std::memory_order_relaxed)) {
             return;
         }
 
@@ -43,9 +45,20 @@ public:
             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 now.time_since_epoch()) % 1000;
 
-            log_line << std::put_time(std::localtime(&time_t), "%Y-%m-%d %H:%M:%S");
-            log_line << "." << std::setfill('0') << std::setw(3) << ms.count();
-            log_line << " ";
+            std::tm tm_buf{};
+#ifdef _WIN32
+            if (localtime_s(&tm_buf, &time_t) == 0) {
+                log_line << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S");
+                log_line << "." << std::setfill('0') << std::setw(3) << ms.count();
+                log_line << " ";
+            }
+#else
+            if (localtime_r(&time_t, &tm_buf) != nullptr) {
+                log_line << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S");
+                log_line << "." << std::setfill('0') << std::setw(3) << ms.count();
+                log_line << " ";
+            }
+#endif
         }
 
         // Add color code
@@ -88,7 +101,8 @@ public:
 
     static LogLevel stringToLevel(const std::string& level_str) {
         std::string upper_str = level_str;
-        std::transform(upper_str.begin(), upper_str.end(), upper_str.begin(), ::toupper);
+        std::transform(upper_str.begin(), upper_str.end(), upper_str.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
 
         if (upper_str == "DEBUG") return LogLevel::Debug;
         if (upper_str == "INFO") return LogLevel::Info;
@@ -118,10 +132,11 @@ Logger::Logger() : m_impl(std::make_unique<Impl>()) {
     if (const char* lvl = std::getenv("ORCACLI_LOG_LEVEL")) {
         std::string s(lvl);
         for (auto& c : s) c = (char)std::toupper((unsigned char)c);
-        if (s == "DEBUG" || s == "5" || s == "4") m_impl->min_level = LogLevel::Debug;
-        else if (s == "INFO"    || s == "3") m_impl->min_level = LogLevel::Info;
-        else if (s == "WARNING" || s == "2") m_impl->min_level = LogLevel::Warning;
-        else if (s == "ERROR"   || s == "1") m_impl->min_level = LogLevel::Error;
+        if (s == "DEBUG" || s == "5" || s == "4") m_impl->min_level.store(LogLevel::Debug, std::memory_order_relaxed);
+        else if (s == "INFO"    || s == "3") m_impl->min_level.store(LogLevel::Info, std::memory_order_relaxed);
+        else if (s == "WARNING" || s == "WARN" || s == "2") m_impl->min_level.store(LogLevel::Warning, std::memory_order_relaxed);
+        else if (s == "ERROR"   || s == "1") m_impl->min_level.store(LogLevel::Error, std::memory_order_relaxed);
+        else if (s == "FATAL"   || s == "0") m_impl->min_level.store(LogLevel::Fatal, std::memory_order_relaxed);
     }
 }
 
@@ -133,22 +148,25 @@ Logger& Logger::getInstance() {
 }
 
 void Logger::setLogLevel(LogLevel level) {
-    m_impl->min_level = level;
+    m_impl->min_level.store(level, std::memory_order_relaxed);
 }
 
 LogLevel Logger::getLogLevel() const {
-    return m_impl->min_level;
+    return m_impl->min_level.load(std::memory_order_relaxed);
 }
 
 void Logger::setOutputStream(std::ostream& stream) {
+    std::lock_guard<std::mutex> lock(m_impl->log_mutex);
     m_impl->output_stream = &stream;
 }
 
 void Logger::setTimestampEnabled(bool enable) {
+    std::lock_guard<std::mutex> lock(m_impl->log_mutex);
     m_impl->timestamp_enabled = enable;
 }
 
 void Logger::setColorEnabled(bool enable) {
+    std::lock_guard<std::mutex> lock(m_impl->log_mutex);
     m_impl->color_enabled = enable;
 }
 

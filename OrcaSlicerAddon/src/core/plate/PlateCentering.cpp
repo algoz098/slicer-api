@@ -47,7 +47,9 @@ bool compute_and_set_plate_origin_from_model_instances(Slic3r::Model* model,
         double origin_x = 0.0, origin_y = 0.0;
         size_t instance_count = 0;
         for (auto *obj : model->objects) {
+            if (!obj) continue;
             for (auto *inst : obj->instances) {
+                if (!inst) continue;
                 Slic3r::Vec3d aoff = inst->get_offset_to_assembly();
                 const double col = std::round(aoff(0) / stride_x);
                 const double row = std::round(-aoff(1) / stride_y);
@@ -168,6 +170,7 @@ bool center_instances_on_bed_center(Slic3r::Model* model,
         for (auto *obj : model->objects) {
             if (!obj) continue;
             for (auto *inst : obj->instances) {
+                if (!inst) continue;
                 auto tf = inst->get_transformation();
                 Slic3r::Vec3d toff = tf.get_offset();
                 toff(0) += dx; toff(1) += dy;
@@ -255,7 +258,9 @@ bool normalize_model_instances_to_plate_local(Slic3r::Model* model,
         bool origin_found = false;
         double asm_origin_x = 0.0, asm_origin_y = 0.0;
         for (auto *obj : model->objects) {
+            if (!obj) continue;
             for (auto *inst : obj->instances) {
+                if (!inst) continue;
                 Slic3r::Vec3d aoff = inst->get_offset_to_assembly();
                 const double col = std::round(aoff(0) / stride_x);
                 const double row = std::round(-aoff(1) / stride_y);
@@ -268,7 +273,9 @@ bool normalize_model_instances_to_plate_local(Slic3r::Model* model,
 
         size_t adjusted = 0;
         for (auto *obj : model->objects) {
+            if (!obj) continue;
             for (auto *inst : obj->instances) {
+                if (!inst) continue;
                 Slic3r::Vec3d aoff = inst->get_offset_to_assembly();
                 aoff(0) -= asm_origin_x; aoff(1) -= asm_origin_y;
                 inst->set_offset_to_assembly(aoff);

@@ -64,5 +64,8 @@ std::vector<std::string> list_process_profiles(const std::string& resources_path
 bool apply_generic_fallback_config(Slic3r::DynamicPrintConfig& config,
                                    const std::string& resources_path);
 
+// Clear cached vendor/resources state on shutdown or re-initialization.
+void reset_vendor_cache();
+
 }} // namespace OrcaSlicerCli::config
 

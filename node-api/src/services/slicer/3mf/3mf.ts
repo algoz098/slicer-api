@@ -16,9 +16,12 @@ import {
 import type { Application } from '../../../declarations'
 import { Slicer3MfService, getOptions } from './3mf.class'
 import { slicer3MfPath, slicer3MfMethods } from './3mf.shared'
+import { cleanupMultipartOnErrorHook, createPreValidationHook } from '../upload-utils'
 
 export * from './3mf.class'
 export * from './3mf.schema'
+
+const parseMultipartFields = createPreValidationHook({ parseJson: true, coercePlate: true })
 
 // A configure function that registers the service and its hooks via `app.configure`
 export const slicer3Mf = (app: Application) => {
@@ -46,44 +49,12 @@ export const slicer3Mf = (app: Application) => {
       find: [],
       get: [],
       create: [
-        (ctx: any) => {
-          const { data } = ctx
-
-          // Coerce multipart 'options' (string) to object
-          if (data?.options) {
-            if (typeof data.options === 'string') {
-              try {
-                data.options = JSON.parse(data.options)
-              } catch (err: any) {
-                throw new Error('Failed to parse "options" as JSON')
-              }
-            }
-          }
-
-          // Coerce multipart 'config' (string) to object
-          if (data?.config) {
-            if (typeof data.config === 'string') {
-              try {
-                data.config = JSON.parse(data.config)
-              } catch (err: any) {
-                throw new Error('Failed to parse "config" as JSON')
-              }
-            }
-          }
-
-          // Coerce multipart 'plate' (string) to number
-          if (data?.plate != null && typeof data?.plate === 'string') {
-            const n = Number(data.plate)
-            if (Number.isFinite(n)) data.plate = n
-          }
-
-          if (!data) ctx.data = {}
-          else ctx.data = data
-        },
+        parseMultipartFields,
         schemaHooks.validateData(slicer3MfDataValidator),
         schemaHooks.resolveData(slicer3MfDataResolver)
       ],
       patch: [
+        parseMultipartFields,
         schemaHooks.validateData(slicer3MfPatchValidator),
         schemaHooks.resolveData(slicer3MfPatchResolver)
       ],
@@ -93,7 +64,7 @@ export const slicer3Mf = (app: Application) => {
       all: []
     },
     error: {
-      all: []
+      all: [cleanupMultipartOnErrorHook]
     }
   })
 }

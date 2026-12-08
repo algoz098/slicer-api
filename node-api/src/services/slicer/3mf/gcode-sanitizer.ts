@@ -23,7 +23,13 @@ const GCODE_TEMPLATE_KEYS = [
   'layer_change_gcode',
   'time_lapse_gcode',
   'printing_by_object_gcode',
-  'before_layer_change_gcode'
+  'before_layer_change_gcode',
+  'wrapping_detection_gcode',
+  'template_custom_gcode',
+  'process_change_extrusion_role_gcode',
+  'file_start_gcode',
+  'change_extrusion_role_gcode',
+  'filament_change_extrusion_role_gcode'
 ] as const
 
 /**
@@ -80,14 +86,20 @@ function sanitizeTemplate(template: string, key: string): string {
     result = result.replace(indexedPattern, defaultVal)
 
     // (c) Bare variable references (no indexing)
-    const barePattern = new RegExp('(?<![a-zA-Z_])' + escapedName + '(?![a-zA-Z_\\[])', 'g')
+    const barePattern = new RegExp('(?<![a-zA-Z0-9_])' + escapedName + '(?![a-zA-Z0-9_\\[])', 'g')
     result = result.replace(barePattern, defaultVal)
   }
 
-  // --- 2. Guard bare {expression} blocks using previous_extruder as index ---
+  // --- 2. Guard bare {expression} and legacy [var[previous_extruder]] blocks using previous_extruder as index ---
   // BBL change_filament_gcode contains: M620.1 E F[...] T{nozzle_temperature_range_high[previous_extruder]}
-  // When previous_extruder = -1, this causes a negative vector index crash.
+  // When previous_extruder = -1, legacy bracket syntax throws "Negative vector index".
   // Wrap the index expression so it falls back to 0 when previous_extruder is negative.
+  result = result.replace(
+    /\[([a-zA-Z_][a-zA-Z0-9_]*)\[previous_extruder\]\]/g,
+    (match, varName) => {
+      return `{${varName}[previous_extruder >= 0 ? previous_extruder : 0]}`
+    }
+  )
   result = result.replace(
     /\{([a-zA-Z_][a-zA-Z0-9_]*)\[previous_extruder\]\}/g,
     (match, varName) => {
@@ -104,15 +116,16 @@ function sanitizeTemplate(template: string, key: string): string {
   // Strategy: wrap `{if EXPR[previous_extruder]...}` blocks so the
   // condition is only evaluated when previous_extruder >= 0.
   //
-  // We look for `{if ...` lines containing `[previous_extruder]` and
-  // prepend a guard: `{if previous_extruder >= 0 && (original_condition)}`
+  // We look for `{if ...` conditions containing `[previous_extruder]` (without crossing `}`)
+  // and prepend a guard: `{if previous_extruder >= 0 && (original_condition)}`
   if (result.includes('previous_extruder')) {
-    // Match {if ...condition containing [previous_extruder]...}
+    const alreadyGuarded = /previous_extruder\s*>=\s*0/
+
+    // Match {if ...condition containing [previous_extruder]...} without crossing `}`
     result = result.replace(
-      /\{if\s+((?:(?!\{(?:if|elsif|else|endif)).)*?\[previous_extruder\].*?)\}/g,
+      /\{if\s+([^}]*?\[previous_extruder\][^}]*?)\}/g,
       (match, condition) => {
-        // If already guarded, skip
-        if (condition.includes('previous_extruder >= 0') || condition.includes('previous_extruder>= 0')) {
+        if (alreadyGuarded.test(condition)) {
           return match
         }
         return `{if previous_extruder >= 0 && (${condition.trim()})}`
@@ -121,9 +134,9 @@ function sanitizeTemplate(template: string, key: string): string {
 
     // Same for {elsif ...}
     result = result.replace(
-      /\{elsif\s+((?:(?!\{(?:if|elsif|else|endif)).)*?\[previous_extruder\].*?)\}/g,
+      /\{elsif\s+([^}]*?\[previous_extruder\][^}]*?)\}/g,
       (match, condition) => {
-        if (condition.includes('previous_extruder >= 0') || condition.includes('previous_extruder>= 0')) {
+        if (alreadyGuarded.test(condition)) {
           return match
         }
         return `{elsif previous_extruder >= 0 && (${condition.trim()})}`

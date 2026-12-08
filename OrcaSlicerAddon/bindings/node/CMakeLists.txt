@@ -6,6 +6,10 @@ project(orcaslicer_node LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+endif()
+
 
 # CMake for Node.js addon binding
 
@@ -105,8 +109,13 @@ if(NOT HAVE_NODE_INC AND NOT EXTRA_NODE_INC)
     message(FATAL_ERROR "Node.js headers not found. Build with cmake-js or provide NodeJS package or add devDependency 'node-api-headers'.")
 endif()
 
+set(_ADDON_SOURCES src/addon.cc)
+if(WIN32 AND DEFINED CMAKE_JS_SRC AND NOT "${CMAKE_JS_SRC}" STREQUAL "")
+    list(APPEND _ADDON_SOURCES ${CMAKE_JS_SRC})
+endif()
+
 add_library(orcaslicer_node MODULE
-    src/addon.cc
+    ${_ADDON_SOURCES}
 )
 
 # Ensure the engine is built before the addon (addon dlopens the engine at runtime)
@@ -125,7 +134,7 @@ set_target_properties(orcaslicer_node PROPERTIES
 if(NodeJS_FOUND)
     target_include_directories(orcaslicer_node PRIVATE ${NodeJS_INCLUDE_DIRS})
 endif()
-if(DEFINED CMAKE_JS_INC)
+if(DEFINED CMAKE_JS_INC AND NOT "${CMAKE_JS_INC}" STREQUAL "")
     target_include_directories(orcaslicer_node PRIVATE ${CMAKE_JS_INC})
 endif()
 if(EXTRA_NODE_INC)
@@ -134,7 +143,7 @@ endif()
 # Note: The addon no longer links directly to the core; it dlopens liborcacli_engine at runtime.
 
 # Link Node libs if provided (cmake-js or FindNodeJS)
-if(DEFINED CMAKE_JS_LIB)
+if(DEFINED CMAKE_JS_LIB AND NOT "${CMAKE_JS_LIB}" STREQUAL "")
     target_link_libraries(orcaslicer_node PRIVATE ${CMAKE_JS_LIB})
 endif()
 if(NodeJS_FOUND)
@@ -142,6 +151,15 @@ if(NodeJS_FOUND)
         target_link_libraries(orcaslicer_node PRIVATE NodeJS::NodeJS)
     elseif(DEFINED NodeJS_LIBRARIES)
         target_link_libraries(orcaslicer_node PRIVATE ${NodeJS_LIBRARIES})
+    endif()
+endif()
+
+if(MSVC)
+    target_compile_definitions(orcaslicer_node PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(orcaslicer_node PRIVATE /utf-8 /EHsc)
+    if(DEFINED CMAKE_JS_SRC AND NOT "${CMAKE_JS_SRC}" STREQUAL "")
+        target_link_options(orcaslicer_node PRIVATE "/DELAYLOAD:NODE.EXE")
+        target_link_libraries(orcaslicer_node PRIVATE delayimp.lib)
     endif()
 endif()
 

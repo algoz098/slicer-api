@@ -14,11 +14,15 @@ const server = app.listen(port).then((srv: any) => {
   process.exit(1)
 })
 
+let shuttingDown = false
+
 const shutdown = async (signal: string) => {
+  if (shuttingDown) return
+  shuttingDown = true
   logger.info('Received %s — shutting down gracefully', signal)
   try {
     const srv = await server
-    if (srv) await new Promise<void>((resolve) => srv.close(() => resolve()))
+    await app.teardown(srv)
   } catch {}
   process.exit(0)
 }

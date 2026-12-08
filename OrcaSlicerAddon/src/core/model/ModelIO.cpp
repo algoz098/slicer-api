@@ -49,6 +49,28 @@ bool load_stl(const std::string& filename,
     return true;
 }
 
+bool load_obj(const std::string& filename,
+              Slic3r::Model& model,
+              std::string& last_error)
+{
+    try {
+        Slic3r::Model loaded = Slic3r::Model::read_from_file(
+            filename,
+            nullptr,
+            nullptr,
+            Slic3r::LoadStrategy::LoadModel);
+        if (loaded.objects.empty()) {
+            last_error = "OBJ file contains no objects: " + filename;
+            return false;
+        }
+        model = std::move(loaded);
+        return true;
+    } catch (const std::exception& e) {
+        last_error = std::string("Failed to read OBJ file: ") + e.what();
+        return false;
+    }
+}
+
 bool ensure_default_instances(Slic3r::Model& model,
                               std::string& last_error)
 {
@@ -93,6 +115,14 @@ bool load_3mf_project(
 
     ConfigSubstitutionContext config_substitutions{ForwardCompatibilitySubstitutionRule::Enable};
     std::vector<Preset*> project_presets;
+    struct ProjectPresetsGuard {
+        std::vector<Preset*>& list;
+        void clear() {
+            for (Preset* p : list) delete p;
+            list.clear();
+        }
+        ~ProjectPresetsGuard() { clear(); }
+    } project_presets_guard{project_presets};
     bool is_bbl_3mf = false;
     Semver file_version;
 
@@ -132,23 +162,29 @@ bool load_3mf_project(
                       + " returned empty model, retrying without plate filter...");
             // Reset state for retry
             config_substitutions = ConfigSubstitutionContext{ForwardCompatibilitySubstitutionRule::Enable};
-            project_presets.clear();
+            project_presets_guard.clear();
             is_bbl_3mf = false;
-            plate_data_src.clear();
+            release_PlateData_list(plate_data_src);
+            config.erase("different_settings_to_system");
 
-            loaded = Model::read_from_file(
-                filename,
-                &config,
-                &config_substitutions,
-                LoadStrategy::LoadModel | LoadStrategy::LoadConfig,
-                &plate_data_src,
-                &project_presets,
-                &is_bbl_3mf,
-                &file_version,
-                nullptr,
-                nullptr,
-                nullptr,
-                0); // plate_id = 0 loads all objects
+            try {
+                loaded = Model::read_from_file(
+                    filename,
+                    &config,
+                    &config_substitutions,
+                    LoadStrategy::LoadModel | LoadStrategy::LoadConfig,
+                    &plate_data_src,
+                    &project_presets,
+                    &is_bbl_3mf,
+                    &file_version,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    0); // plate_id = 0 loads all objects
+            } catch (const std::exception& retry_err) {
+                last_error = retry_err.what();
+                throw;
+            }
             LOG_INFO(std::string("INFO: [ModelIO] Retry succeeded, loaded ")
                       + std::to_string(loaded.objects.size()) + " object(s) without plate filter");
         } else {
@@ -187,10 +223,9 @@ bool load_3mf_project(
     }
     has_project_embedded_presets = !project_presets.empty();
 
-    // Plate metadata hints
+    // Plate metadata hints (plate_id is 1-based, plate_data_src is 0-based)
     if (!plate_data_src.empty()) {
-        int idx_i = plate_id;
-        if (idx_i < 0) idx_i = 0;
+        int idx_i = (plate_id > 0 ? plate_id - 1 : 0);
         int max_i = int(plate_data_src.size()) - 1;
         if (idx_i > max_i) idx_i = max_i;
         PlateData* pd = plate_data_src[size_t(idx_i)];
@@ -330,8 +365,7 @@ bool load_3mf_project(
         //   - Settings from plate_data.config can still be overridden by API custom_settings later
         //
         if (!plate_data_src.empty()) {
-            int idx = plate_id;
-            if (idx < 0) idx = 0;
+            int idx = (plate_id > 0 ? plate_id - 1 : 0);
             int max_idx = static_cast<int>(plate_data_src.size()) - 1;
             if (idx > max_idx) idx = max_idx;
 

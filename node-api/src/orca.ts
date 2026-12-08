@@ -1,3 +1,5 @@
+import * as fs from 'node:fs'
+import * as os from 'node:os'
 import * as path from 'node:path'
 import { logger } from './logger'
 
@@ -6,12 +8,6 @@ import { logger } from './logger'
 if (!process.env.ORCACLI_PREFER_PREBUILT && !process.env.ORCACLI_PREFER_LOCAL) {
   process.env.ORCACLI_PREFER_LOCAL = '1'
 }
-
-const addonDir =
-  process.env.ORCACLI_ADDON_DIR || path.resolve(__dirname, '../../OrcaSlicerAddon/bindings/node')
-
-logger.debug('[Orca] Initializing addon...')
-const resourcesPath = process.env.ORCACLI_RESOURCES || path.resolve(__dirname, '../../OrcaSlicer/resources')
 
 /**
  * Inicializa o addon OrcaSlicer.
@@ -23,14 +19,24 @@ const resourcesPath = process.env.ORCACLI_RESOURCES || path.resolve(__dirname, '
  * - O addon usa FullPrintConfig::defaults() como fallback para valores nao especificados
  */
 export default function (app: any) {
+  const addonDir =
+    process.env.ORCACLI_ADDON_DIR || path.resolve(__dirname, '../../OrcaSlicerAddon/bindings/node')
+  const resourcesPath =
+    process.env.ORCACLI_RESOURCES || path.resolve(__dirname, '../../OrcaSlicer/resources')
+
   try {
+    logger.debug('[Orca] Initializing addon...')
+    if (!fs.existsSync(resourcesPath)) {
+      logger.warn(`[Orca] Resources directory not found: ${resourcesPath}`)
+    }
+
     const orca = require(addonDir)
     logger.debug(`[Orca] Started loading. addonDir=${addonDir} resourcesPath=${resourcesPath}`)
 
     const prevCwd = process.cwd()
     try {
       try {
-        process.chdir('/tmp')
+        process.chdir(os.tmpdir())
       } catch {
         // ignore
       }

@@ -49,7 +49,7 @@ describe('medias service functional tests', () => {
     assert.ok(Array.isArray(resp.data), 'Resposta deve ser um array')
     assert.ok(resp.data.length === 1, 'Deve retornar exatamente um item')
     const item = resp.data[0]
-    assert.strictEqual(item.path, tempFile)
+    assert.strictEqual(item.path, fs.realpathSync(tempFile))
     const decoded = Buffer.from(item.data, 'base64').toString('utf8')
     assert.strictEqual(decoded, 'temp content')
   })

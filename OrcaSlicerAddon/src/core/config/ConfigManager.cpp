@@ -31,6 +31,12 @@ using OrcaSlicerCli::util::safe_build_config;
 static std::string g_resources_path;
 static std::set<std::string> g_loaded_vendors;
 
+void reset_vendor_cache()
+{
+    g_resources_path.clear();
+    g_loaded_vendors.clear();
+}
+
 bool load_json_config(const std::string& file_path,
                       Slic3r::DynamicPrintConfig& config,
                       std::string& last_error)
@@ -146,7 +152,7 @@ bool load_vendor_from_resources(const std::string& resources_path,
                         commons.reserve(machines.is_array() ? machines.size() : 0);
                         for (size_t i = 0; i < machines.size(); ++i) {
                             const auto &entry = machines[i];
-                            if (!entry.is_object() || !entry.contains("sub_path")) continue;
+                            if (!entry.is_object() || !entry.contains("sub_path") || !entry["sub_path"].is_string()) continue;
                             std::string sub = entry["sub_path"].get<std::string>();
                             if (sub.find("common") != std::string::npos) commons.emplace_back(std::move(sub));
                         }
@@ -221,7 +227,7 @@ bool load_vendor_from_resources(const std::string& resources_path,
                         subpaths.reserve(machines.is_array() ? machines.size() : 0);
                         for (size_t i = 0; i < machines.size(); ++i) {
                             const auto &entry = machines[i];
-                            if (!entry.is_object() || !entry.contains("sub_path")) continue;
+                            if (!entry.is_object() || !entry.contains("sub_path") || !entry["sub_path"].is_string()) continue;
                             std::string sub = entry["sub_path"].get<std::string>();
                             if (sub.find("common") != std::string::npos) continue; // skip abstracts
                             subpaths.emplace_back(std::move(sub));
@@ -760,6 +766,12 @@ bool apply_generic_fallback_config(Slic3r::DynamicPrintConfig& config,
         // Printer basics
         config.set_key_value("gcode_flavor", new Slic3r::ConfigOptionEnum<Slic3r::GCodeFlavor>(Slic3r::gcfMarlinLegacy));
         config.set_key_value("printer_technology", new Slic3r::ConfigOptionEnum<Slic3r::PrinterTechnology>(Slic3r::ptFFF));
+        if (!config.has("default_print_profile")) {
+            config.set_key_value("default_print_profile", new Slic3r::ConfigOptionString(""));
+        }
+        if (!config.has("default_filament_profile")) {
+            config.set_key_value("default_filament_profile", new Slic3r::ConfigOptionStrings());
+        }
 
         // Bed and printable area - default 256x256x256 (common for modern printers)
         // ConfigOptionPoints uses Vec2d (double coordinates in mm), not scaled Points
@@ -828,15 +840,15 @@ bool apply_generic_fallback_config(Slic3r::DynamicPrintConfig& config,
         config.set_key_value("sparse_infill_density", new Slic3r::ConfigOptionPercent(15));
 
         // Speeds
-        config.set_key_value("outer_wall_speed", new Slic3r::ConfigOptionFloat(200));
-        config.set_key_value("inner_wall_speed", new Slic3r::ConfigOptionFloat(300));
-        config.set_key_value("sparse_infill_speed", new Slic3r::ConfigOptionFloat(270));
-        config.set_key_value("travel_speed", new Slic3r::ConfigOptionFloat(400));
-        config.set_key_value("initial_layer_speed", new Slic3r::ConfigOptionFloat(50));
+        config.set_key_value("outer_wall_speed", new Slic3r::ConfigOptionFloatsNullable({200}));
+        config.set_key_value("inner_wall_speed", new Slic3r::ConfigOptionFloatsNullable({300}));
+        config.set_key_value("sparse_infill_speed", new Slic3r::ConfigOptionFloatsNullable({270}));
+        config.set_key_value("travel_speed", new Slic3r::ConfigOptionFloatsNullable({400}));
+        config.set_key_value("initial_layer_speed", new Slic3r::ConfigOptionFloatsNullable({50}));
 
         // Acceleration
-        config.set_key_value("default_acceleration", new Slic3r::ConfigOptionFloatOrPercent(10000, false));
-        config.set_key_value("travel_acceleration", new Slic3r::ConfigOptionFloatOrPercent(10000, false));
+        config.set_key_value("default_acceleration", new Slic3r::ConfigOptionFloatsNullable({10000}));
+        config.set_key_value("travel_acceleration", new Slic3r::ConfigOptionFloatsNullable({10000}));
 
         // Machine limits
         Slic3r::ConfigOptionFloats* max_speed_x = new Slic3r::ConfigOptionFloats();

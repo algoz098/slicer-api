@@ -8,7 +8,7 @@ export const logError = async (context: HookContext, next: NextFunction) => {
   } catch (error: any) {
     logger.error(error?.stack || error?.message || String(error))
 
-    if (error.data) {
+    if (error && typeof error === 'object' && 'data' in error && error.data) {
       logger.error('Error data: %O', error.data)
     }
 

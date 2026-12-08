@@ -3,13 +3,17 @@
 
 #include <fstream>
 #include <cstdlib>
+#include <mutex>
 
 namespace OrcaSlicerCli { namespace util {
 
 void dbg_log(const std::string& s)
 {
+    static std::mutex __orcacli_dbg_mutex;
     static std::ofstream __orcacli_dbg_file;
     static bool __orcacli_dbg_inited = false;
+    LOG_DEBUG(s);
+    std::lock_guard<std::mutex> lock(__orcacli_dbg_mutex);
     if (!__orcacli_dbg_inited) {
         const char* p = std::getenv("ORCACLI_DEBUG_LOG_PATH");
         if (p && *p) {
@@ -17,7 +21,6 @@ void dbg_log(const std::string& s)
         }
         __orcacli_dbg_inited = true;
     }
-    LOG_DEBUG(s);
     if (__orcacli_dbg_file.is_open()) {
         __orcacli_dbg_file << s << std::endl;
         __orcacli_dbg_file.flush();

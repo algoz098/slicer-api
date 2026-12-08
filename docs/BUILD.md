@@ -122,6 +122,12 @@ Linked libs (static):
 
 ## Docker build (production)
 
+> **Arch naming**: Docker's `TARGETARCH` is `amd64`/`arm64`, but Node.js'
+> `process.arch` returns `x64`/`arm64`. The `addon-core` stage stages prebuilds
+> under `linux-x64/` (Node convention). The `base` stage normalizes `TARGETARCH`
+> before checking prebuilds paths — do not use `TARGETARCH` directly for
+> prebuilds lookups.
+
 The `Dockerfile` uses a multi-stage build:
 
 ```
@@ -216,4 +222,5 @@ npm run smoke:slicer    # scripts/smoke-slicer.ts
 | `OpenSSL libcrypto not found` (macOS) | `brew install openssl@3` |
 | OOM when compiling AddonCore.cpp | `CI_MAX_JOBS=1` or `LOW_MEM=1` |
 | `.node` loads a stale engine | `ORCACLI_PREFER_LOCAL=1` (default in node-api) |
+| `liborcacli_engine.so not found in prebuilds/linux-amd64/` | Docker `TARGETARCH` uses `amd64` but Node.js prebuilds use `x64`. The `base` stage normalizes via `case "$_ARCH" in amd64) _ARCH=x64;; esac`. If you change the prebuilds path convention, update the normalization. |
 | `FATAL_ERROR: cmake version` (Windows) | Use CMake 3.13–3.31 |

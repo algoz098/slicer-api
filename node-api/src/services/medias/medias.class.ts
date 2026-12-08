@@ -22,7 +22,8 @@ export class MediasService<ServiceParams extends MediasParams = MediasParams>
 
   async find(_params?: ServiceParams): Promise<Medias[]> {
     const { path: reqPath } = _params?.query || {}
-    if (!reqPath) throw new BadRequest('Missing query param: path')
+    if (typeof reqPath !== 'string' || !reqPath) throw new BadRequest('Missing query param: path')
+    if (reqPath.includes('\0')) throw new BadRequest('Invalid query param: path')
 
     const safePath = path.resolve(reqPath)
 
@@ -34,11 +35,19 @@ export class MediasService<ServiceParams extends MediasParams = MediasParams>
     }
 
     // Allowlist of directories
-    const allowedDirs = [
+    const publicCfg = this.options.app.get('public') || 'public'
+    const rawAllowedDirs = [
       os.tmpdir(),
-      path.resolve(this.options.app.get('public') ?? 'public'),
+      path.resolve(publicCfg),
       path.resolve('output_files') // Common output directory
     ]
+    const allowedDirs = rawAllowedDirs.map(dir => {
+      try {
+        return fs.realpathSync(dir)
+      } catch {
+        return path.resolve(dir)
+      }
+    })
 
     const isAllowed = allowedDirs.some(dir => {
       const prefix = dir.endsWith(path.sep) ? dir : dir + path.sep
@@ -50,13 +59,31 @@ export class MediasService<ServiceParams extends MediasParams = MediasParams>
       throw new BadRequest('Access denied: path not allowed')
     }
 
-    if (!fs.existsSync(realPath)) {
-      throw new NotFound('File not found')
+    let stat: fs.Stats
+    try {
+      stat = fs.statSync(realPath)
+    } catch (err: any) {
+      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+        throw new NotFound('File not found')
+      }
+      throw new BadRequest('File not accessible')
+    }
+
+    if (!stat.isFile()) {
+      throw new BadRequest('Path is not a regular file')
     }
 
     // Return path and base64-encoded content so callers on different filesystems can
     // read the file without needing direct filesystem access to this server's /tmp.
-    const content = fs.readFileSync(realPath)
+    let content: Buffer
+    try {
+      content = fs.readFileSync(realPath)
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') {
+        throw new NotFound('File not found')
+      }
+      throw new BadRequest('Unable to read file')
+    }
     return [{ path: realPath, data: content.toString('base64') }]
   }
 

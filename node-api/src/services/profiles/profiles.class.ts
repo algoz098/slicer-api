@@ -1,6 +1,6 @@
 // For more information about this file see https://dove.feathersjs.com/guides/cli/service.class.html#custom-services
 import type { Id, Params, ServiceInterface } from '@feathersjs/feathers'
-import { NotFound } from '@feathersjs/errors'
+import { BadRequest, NotFound } from '@feathersjs/errors'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 
@@ -15,27 +15,91 @@ export interface ProfilesServiceOptions {
 
 export interface ProfilesParams extends Params<ProfilesQuery> {}
 
-type ProfileType = 'machine' | 'filament' | 'process'
+export type ProfileType = 'machine' | 'filament' | 'process'
 
 interface ProfileInfo {
   name: string
   type: ProfileType
   vendor: string
   filePath: string
+  inherits?: string
+  instantiable: boolean
+}
+
+interface ProfileIndexCache {
+  profiles: ProfileInfo[]
+  byVendorTypeName: Map<string, ProfileInfo>
+  byTypeName: Map<string, ProfileInfo[]>
+  rootReal: string
 }
 
 // Cache for profile index
-let profileIndex: ProfileInfo[] | null = null
+let profileCache: ProfileIndexCache | null = null
 let profilesRoot: string | null = null
+
+export function clearProfileCache(): void {
+  profileCache = null
+  profilesRoot = null
+}
+
+function isInsideDir(targetReal: string, baseReal: string): boolean {
+  const prefix = baseReal.endsWith(path.sep) ? baseReal : baseReal + path.sep
+  return targetReal.startsWith(prefix)
+}
+
+function safeRealpath(target: string): string | null {
+  try {
+    return fs.realpathSync(target)
+  } catch {
+    return null
+  }
+}
 
 // Parse a profile JSON file
 function parseProfile(filePath: string): Record<string, unknown> | null {
   try {
     const content = fs.readFileSync(filePath, 'utf8')
-    return JSON.parse(content)
+    const parsed = JSON.parse(content)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
   } catch {
     return null
   }
+}
+
+function findProfileEntry(
+  profileName: string,
+  type: ProfileType,
+  vendor: string,
+  cache: ProfileIndexCache
+): { filePath: string; vendor: string } | null {
+  const sameVendor = cache.byVendorTypeName.get(`${vendor}\0${type}\0${profileName}`)
+  if (sameVendor) {
+    return { filePath: sameVendor.filePath, vendor: sameVendor.vendor }
+  }
+
+  if (
+    cache.rootReal &&
+    profileName &&
+    !profileName.includes('\0') &&
+    !profileName.includes('/') &&
+    !profileName.includes('\\') &&
+    profileName !== '.' &&
+    profileName !== '..'
+  ) {
+    const candidate = path.join(cache.rootReal, vendor, type, `${profileName}.json`)
+    const candidateReal = safeRealpath(candidate)
+    const vendorTypeReal = safeRealpath(path.join(cache.rootReal, vendor, type))
+    if (candidateReal && vendorTypeReal && isInsideDir(candidateReal, vendorTypeReal)) {
+      return { filePath: candidateReal, vendor }
+    }
+  }
+
+  const crossVendor = cache.byTypeName.get(`${type}\0${profileName}`)
+  if (crossVendor && crossVendor.length > 0) {
+    return { filePath: crossVendor[0].filePath, vendor: crossVendor[0].vendor }
+  }
+
+  return null
 }
 
 // Resolve inheritance chain and merge configs
@@ -43,65 +107,53 @@ function resolveInheritance(
   profileName: string,
   type: ProfileType,
   vendor: string,
-  index: ProfileInfo[],
-  root: string,
-  visited: Set<string> = new Set()
+  cache: ProfileIndexCache,
+  visited: Set<string> = new Set(),
+  initialFilePath?: string
 ): Record<string, unknown> {
-  if (visited.has(profileName)) {
-    return {} // Circular reference protection
+  let filePath = initialFilePath
+  let currentVendor = vendor
+
+  if (!filePath) {
+    const entry = findProfileEntry(profileName, type, vendor, cache)
+    if (!entry) return {}
+    filePath = entry.filePath
+    currentVendor = entry.vendor
   }
-  visited.add(profileName)
 
-  // Find the profile file
-  const typeDir = type === 'machine' ? 'machine' : type
-  const profilePath = path.join(root, vendor, typeDir, `${profileName}.json`)
-
-  if (!path.resolve(profilePath).startsWith(path.resolve(root))) {
+  const canonical = safeRealpath(filePath)
+  if (!canonical || !cache.rootReal || !isInsideDir(canonical, cache.rootReal)) {
     return {}
   }
 
-  let profile = parseProfile(profilePath)
+  if (visited.has(canonical)) {
+    return {} // Circular reference protection
+  }
+  visited.add(canonical)
+
+  const profile = parseProfile(canonical)
   if (!profile) {
-    // Try to find by name in the index
-    const found = index.find(p => p.name === profileName && p.type === type && p.vendor === vendor)
-    if (found) {
-      profile = parseProfile(found.filePath)
-    }
-    if (!profile) {
-      // Try to find in same vendor without exact match
-      const vendorDir = path.join(root, vendor, typeDir)
-      if (fs.existsSync(vendorDir)) {
-        const files = fs.readdirSync(vendorDir)
-        for (const file of files) {
-          if (file.endsWith('.json')) {
-            const fp = path.join(vendorDir, file)
-            const parsed = parseProfile(fp)
-            if (parsed && parsed.name === profileName) {
-              profile = parsed
-              break
-            }
-          }
-        }
+    return {}
+  }
+
+  const inherits = typeof profile.inherits === 'string' && profile.inherits ? profile.inherits : undefined
+  let merged: Record<string, unknown> = {}
+
+  if (inherits) {
+    merged = resolveInheritance(inherits, type, currentVendor, cache, visited)
+  }
+
+  if (Array.isArray(profile.include)) {
+    for (const inc of profile.include) {
+      if (typeof inc === 'string' && inc) {
+        const incConfig = resolveInheritance(inc, type, currentVendor, cache, visited)
+        Object.assign(merged, incConfig)
       }
     }
   }
 
-  if (!profile) {
-    return {}
-  }
-
-  const inherits = profile.inherits as string | undefined
-  let baseConfig: Record<string, unknown> = {}
-
-  if (inherits) {
-    // Resolve parent config first
-    baseConfig = resolveInheritance(inherits, type, vendor, index, root, visited)
-  }
-
-  // Merge: parent config overwritten by current profile
-  const merged = { ...baseConfig }
   for (const [key, value] of Object.entries(profile)) {
-    if (key !== 'inherits') {
+    if (key !== 'inherits' && key !== 'include') {
       merged[key] = value
     }
   }
@@ -109,62 +161,135 @@ function resolveInheritance(
   return merged
 }
 
-// Build the profile index by scanning all vendors
-function buildProfileIndex(resourcesPath: string): ProfileInfo[] {
-  const profiles: ProfileInfo[] = []
-  const profilesDir = path.join(resourcesPath, 'profiles')
-
-  if (!fs.existsSync(profilesDir)) {
-    return profiles
+function collectJsonFiles(dir: string, rootReal: string, out: string[]): void {
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return
   }
 
-  const entries = fs.readdirSync(profilesDir)
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name)
+    const real = safeRealpath(fullPath)
+    if (!real || !isInsideDir(real, rootReal)) {
+      continue
+    }
+
+    let stat: fs.Stats
+    try {
+      stat = fs.statSync(real)
+    } catch {
+      continue
+    }
+
+    if (stat.isDirectory()) {
+      collectJsonFiles(real, rootReal, out)
+    } else if (stat.isFile() && entry.name.endsWith('.json')) {
+      out.push(real)
+    }
+  }
+}
+
+// Build the profile index by scanning all vendors
+function buildProfileIndex(resourcesPath: string): ProfileIndexCache {
+  const profiles: ProfileInfo[] = []
+  const byVendorTypeName = new Map<string, ProfileInfo>()
+  const byTypeName = new Map<string, ProfileInfo[]>()
+  const profilesDir = path.join(resourcesPath, 'profiles')
+  const rootReal = safeRealpath(profilesDir)
+
+  if (!rootReal) {
+    return { profiles, byVendorTypeName, byTypeName, rootReal: '' }
+  }
+
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(rootReal, { withFileTypes: true })
+  } catch {
+    return { profiles, byVendorTypeName, byTypeName, rootReal }
+  }
+
+  const typeDirs: { dir: string; type: ProfileType }[] = [
+    { dir: 'machine', type: 'machine' },
+    { dir: 'filament', type: 'filament' },
+    { dir: 'process', type: 'process' }
+  ]
 
   for (const entry of entries) {
-    const vendorPath = path.join(profilesDir, entry)
-    const stat = fs.statSync(vendorPath)
+    const vendorPath = path.join(rootReal, entry.name)
+    const vendorReal = safeRealpath(vendorPath)
+    if (!vendorReal || !isInsideDir(vendorReal, rootReal)) {
+      continue
+    }
+
+    let stat: fs.Stats
+    try {
+      stat = fs.statSync(vendorReal)
+    } catch {
+      continue
+    }
 
     if (!stat.isDirectory()) {
       continue
     }
 
-    const vendor = entry
-    const typeDirs: { dir: string; type: ProfileType }[] = [
-      { dir: 'machine', type: 'machine' },
-      { dir: 'filament', type: 'filament' },
-      { dir: 'process', type: 'process' }
-    ]
+    const vendor = entry.name
 
     for (const { dir, type } of typeDirs) {
-      const typeDir = path.join(vendorPath, dir)
-      if (!fs.existsSync(typeDir)) {
+      const typeDir = path.join(vendorReal, dir)
+      const typeDirReal = safeRealpath(typeDir)
+      if (!typeDirReal || !isInsideDir(typeDirReal, vendorReal)) {
         continue
       }
 
-      const files = fs.readdirSync(typeDir)
-      for (const file of files) {
-        if (!file.endsWith('.json')) {
-          continue
-        }
+      const files: string[] = []
+      collectJsonFiles(typeDirReal, typeDirReal, files)
 
-        const filePath = path.join(typeDir, file)
+      for (const filePath of files) {
         const parsed = parseProfile(filePath)
         if (!parsed) {
           continue
         }
 
-        const name = (parsed.name as string) || path.basename(file, '.json')
-        // Skip common/base profiles that are not instantiable
-        if (parsed.instantiation === 'false' || name.startsWith('fdm_')) {
-          continue
+        const name = (typeof parsed.name === 'string' && parsed.name) || path.basename(filePath, '.json')
+        const inherits = typeof parsed.inherits === 'string' && parsed.inherits ? parsed.inherits : undefined
+        const instantiable =
+          parsed.instantiation !== 'false' && parsed.instantiation !== false && !name.startsWith('fdm_')
+
+        const info: ProfileInfo = {
+          name,
+          type,
+          vendor,
+          filePath,
+          inherits,
+          instantiable
         }
 
-        profiles.push({ name, type, vendor, filePath })
+        const vtKey = `${vendor}\0${type}\0${name}`
+        if (!byVendorTypeName.has(vtKey)) {
+          byVendorTypeName.set(vtKey, info)
+        }
+        const tKey = `${type}\0${name}`
+        const arr = byTypeName.get(tKey)
+        if (arr) {
+          arr.push(info)
+        } else {
+          byTypeName.set(tKey, [info])
+        }
+
+        if (instantiable) {
+          profiles.push(info)
+        }
       }
     }
   }
 
-  return profiles
+  profiles.sort((a, b) =>
+    a.vendor.localeCompare(b.vendor) || a.type.localeCompare(b.type) || a.name.localeCompare(b.name)
+  )
+
+  return { profiles, byVendorTypeName, byTypeName, rootReal }
 }
 
 // Get resource path from app
@@ -173,13 +298,63 @@ function getResourcesPath(app: Application): string {
 }
 
 // Ensure index is built
-function ensureIndex(app: Application): { index: ProfileInfo[]; root: string } {
+function ensureIndex(app: Application): ProfileIndexCache {
   const resourcesPath = getResourcesPath(app)
-  if (!profileIndex || profilesRoot !== resourcesPath) {
+  if (!profileCache || profilesRoot !== resourcesPath) {
     profilesRoot = resourcesPath
-    profileIndex = buildProfileIndex(resourcesPath)
+    profileCache = buildProfileIndex(resourcesPath)
   }
-  return { index: profileIndex, root: path.join(resourcesPath, 'profiles') }
+  return profileCache
+}
+
+export function resolveProfileConfig(
+  app: Application,
+  profileName: string,
+  type: ProfileType,
+  vendor?: string
+): Record<string, unknown> | null {
+  if (!profileName || typeof profileName !== 'string') return null
+  const cache = ensureIndex(app)
+  if (!cache.rootReal) return null
+
+  let candidates: ProfileInfo[] = []
+  if (vendor) {
+    const exact = cache.byVendorTypeName.get(`${vendor}\0${type}\0${profileName}`)
+    if (exact) candidates = [exact]
+  }
+  if (candidates.length === 0) {
+    candidates = cache.byTypeName.get(`${type}\0${profileName}`) || []
+  }
+  if (candidates.length === 0) return null
+
+  const match = candidates[0]
+  return resolveInheritance(match.name, match.type, match.vendor, cache, new Set(), match.filePath)
+}
+
+function decodeProfileId(id: Id): string {
+  const raw = String(id)
+  if (raw.includes('\0')) {
+    throw new BadRequest('Invalid profile identifier')
+  }
+  if (!raw.includes('%')) return raw
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
+function matchesQueryField(value: string, filter: unknown): boolean {
+  if (filter === undefined) return true
+  if (typeof filter === 'string') return value === filter
+  if (filter && typeof filter === 'object' && !Array.isArray(filter)) {
+    const ops = filter as Record<string, unknown>
+    if (ops.$ne !== undefined && value === ops.$ne) return false
+    if (Array.isArray(ops.$in) && !ops.$in.includes(value)) return false
+    if (Array.isArray(ops.$nin) && ops.$nin.includes(value)) return false
+    return true
+  }
+  return false
 }
 
 export class ProfilesService<ServiceParams extends ProfilesParams = ProfilesParams>
@@ -189,42 +364,39 @@ export class ProfilesService<ServiceParams extends ProfilesParams = ProfilesPara
 
   // List all available profiles
   async find(params?: ServiceParams): Promise<Profiles[]> {
-    const { index, root } = ensureIndex(this.options.app)
+    const cache = ensureIndex(this.options.app)
     const query = params?.query || {}
 
-    let filtered = index
-    if (query.type) {
-      filtered = filtered.filter(p => p.type === query.type)
+    let filtered = cache.profiles
+    if (query.type !== undefined) {
+      filtered = filtered.filter(p => matchesQueryField(p.type, query.type))
     }
-    if (query.vendor) {
-      filtered = filtered.filter(p => p.vendor === query.vendor)
+    if (query.vendor !== undefined) {
+      filtered = filtered.filter(p => matchesQueryField(p.vendor, query.vendor))
     }
 
-    return filtered.map(p => {
-      const parsed = parseProfile(p.filePath) || {}
-      return {
-        name: p.name,
-        type: p.type,
-        vendor: p.vendor,
-        inherits: parsed.inherits as string | undefined,
-        config: {} // Empty for list, use get for full config
-      }
-    })
+    return filtered.map(p => ({
+      name: p.name,
+      type: p.type,
+      vendor: p.vendor,
+      inherits: p.inherits,
+      config: {} // Empty for list, use get for full config
+    }))
   }
 
   // Get a specific profile with fully resolved config
   async get(id: Id, params?: ServiceParams): Promise<Profiles> {
-    const { index, root } = ensureIndex(this.options.app)
-    const profileName = decodeURIComponent(String(id))
+    const cache = ensureIndex(this.options.app)
+    const profileName = decodeProfileId(id)
     const query = params?.query || {}
 
     // Find matching profile
-    let matches = index.filter(p => p.name === profileName)
-    if (query.type) {
-      matches = matches.filter(p => p.type === query.type)
+    let matches = cache.profiles.filter(p => p.name === profileName)
+    if (query.type !== undefined) {
+      matches = matches.filter(p => matchesQueryField(p.type, query.type))
     }
-    if (query.vendor) {
-      matches = matches.filter(p => p.vendor === query.vendor)
+    if (query.vendor !== undefined) {
+      matches = matches.filter(p => matchesQueryField(p.vendor, query.vendor))
     }
 
     if (matches.length === 0) {
@@ -233,16 +405,22 @@ export class ProfilesService<ServiceParams extends ProfilesParams = ProfilesPara
 
     // Use first match if multiple
     const profile = matches[0]
-    const parsed = parseProfile(profile.filePath) || {}
 
     // Resolve full config with inheritance
-    const config = resolveInheritance(profile.name, profile.type, profile.vendor, index, root)
+    const config = resolveInheritance(
+      profile.name,
+      profile.type,
+      profile.vendor,
+      cache,
+      new Set(),
+      profile.filePath
+    )
 
     return {
       name: profile.name,
       type: profile.type,
       vendor: profile.vendor,
-      inherits: parsed.inherits as string | undefined,
+      inherits: profile.inherits,
       config
     }
   }

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.13)
 
 # Project definition
-project(OrcaSlicerAddon VERSION 2.3.2 LANGUAGES CXX)
+project(OrcaSlicerAddon VERSION 2.5.2 LANGUAGES CXX)
 
 # Set C++ standard
 set(CMAKE_CXX_STANDARD 17)
@@ -27,15 +27,14 @@ option(ORCACLI_REQUIRE_LIBS "Fail if OrcaSlicer libs are not found" OFF)
 # Node addon option
 option(ORCACLI_BUILD_NODE_ADDON "Build Node.js addon (.node) linking orcacli_core" OFF)
 
-# Verify CMake version compatibility (same as OrcaSlicer)
-if(((MSVC) OR (WIN32)) AND (${CMAKE_VERSION} VERSION_GREATER_EQUAL "4.0"))
-    message(FATAL_ERROR "Only cmake versions between 3.13.x and 3.31.x is supported on windows. Detected version: ${CMAKE_VERSION}")
+if(${CMAKE_VERSION} VERSION_GREATER_EQUAL "4.0")
+    set(CMAKE_POLICY_VERSION_MINIMUM 3.13 CACHE STRING "" FORCE)
 endif()
 
 # Platform-specific settings
 if(APPLE)
     if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
-        set(CMAKE_OSX_DEPLOYMENT_TARGET "11.3")
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0")
     endif()
 endif()
 
@@ -123,11 +122,15 @@ set(CMAKE_PREFIX_PATH
 find_package(Threads REQUIRED)
 
 # Try to find Boost headers (required by libslic3r)
-set(BOOST_ROOT "/opt/homebrew")
+if(APPLE)
+    set(BOOST_ROOT "/opt/homebrew")
+endif()
 # Look for Boost headers in standard locations AND in OrcaSlicer deps install tree
 find_path(BOOST_INCLUDE_DIR NAMES boost/optional.hpp
     HINTS
         "${ORCASLICER_BUILD_DIR}/deps/usr/local/include"
+        "${ORCASLICER_ROOT_DIR}/deps/build/${ORCASLICER_ARCH}/OrcaSlicer_dep/usr/local/include"
+        "${ORCASLICER_ROOT_DIR}/deps/build/x64/OrcaSlicer_dep/usr/local/include"
         "${ORCASLICER_ROOT_DIR}/deps/build/OrcaSlicer_dep/usr/local/include"
         "${ORCASLICER_ROOT_DIR}/deps/build/destdir/usr/local/include"
     PATHS
@@ -145,6 +148,9 @@ if(BOOST_INCLUDE_DIR)
         # BOOST_ASIO_DISABLE_KQUEUE : prevents a Boost ASIO bug on OS X
         target_compile_definitions(boost_headeronly INTERFACE BOOST_ASIO_DISABLE_KQUEUE)
     endif()
+    if (WIN32)
+        target_compile_definitions(boost_headeronly INTERFACE BOOST_ALL_NO_LIB)
+    endif()
 else()
     message(WARNING "Boost headers not found - some features may not work")
 endif()
@@ -158,9 +164,19 @@ include_directories(
 
 # Compiler flags
 if(MSVC)
-    add_compile_options(/W3)
-    if(ORCACLI_STATIC_LINKING)
-        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_compile_options(/W3 /bigobj /EHsc /utf-8 /wd4244 /wd4267 /wd4018 /wd4305)
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        add_compile_options(/Zc:lambda)
+    endif()
+    add_compile_definitions(
+        _SILENCE_CXX17_ADAPTOR_TYPEDEFS_DEPRECATION_WARNING
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+        _CRT_SECURE_NO_WARNINGS
+        _SCL_SECURE_NO_WARNINGS
+    )
+    if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
     endif()
 else()
     add_compile_options(-Wall -Wextra)

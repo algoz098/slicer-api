@@ -54,6 +54,16 @@ void orcacli_destroy(orcacli_handle h) {
     delete e;
 }
 
+static orcacli_operation_result make_error_result(const char* message, const char* details = nullptr) {
+    orcacli_operation_result o{};
+    o.success = false;
+    o.message = message ? dup_cstr(message) : nullptr;
+    o.error_details = details ? dup_cstr(details) : nullptr;
+    o.estimated_time_sec = -1.0;
+    o.filament_used_grams = -1.0;
+    return o;
+}
+
 static orcacli_operation_result make_result(const OrcaSlicerCli::AddonCore::OperationResult& r) {
     orcacli_operation_result o{};
     o.success = r.success;
@@ -69,7 +79,7 @@ orcacli_operation_result orcacli_initialize(orcacli_handle h, const char* resour
     LOG_DEBUG(std::string("orcacli_initialize: resources_path=") + (resources_path ? resources_path : "(null)"));
 
     if (!h) {
-        return orcacli_operation_result{false, dup_cstr("invalid handle"), nullptr};
+        return make_error_result("invalid handle");
     }
 
 #ifdef HAVE_LIBSLIC3R
@@ -80,7 +90,7 @@ orcacli_operation_result orcacli_initialize(orcacli_handle h, const char* resour
         const char* lvl = std::getenv("ORCACLI_LOG_LEVEL");
         if (lvl && *lvl) {
             std::string s(lvl);
-            bool all_digits = !s.empty() && std::all_of(s.begin(), s.end(), ::isdigit);
+            bool all_digits = !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
             if (all_digits) {
                 long v = std::strtol(lvl, nullptr, 10);
                 if (v < 0) v = 0; if (v > 5) v = 5;
@@ -104,27 +114,27 @@ orcacli_operation_result orcacli_initialize(orcacli_handle h, const char* resour
         return make_result(res);
     } catch (const std::exception& ex) {
         LOG_ERROR(std::string("orcacli_initialize: exception: ") + ex.what());
-        return orcacli_operation_result{false, dup_cstr(ex.what()), nullptr};
+        return make_error_result(ex.what());
     } catch (...) {
         LOG_ERROR("orcacli_initialize: unknown exception");
-        return orcacli_operation_result{false, dup_cstr("unknown error in initialize"), nullptr};
+        return make_error_result("unknown error in initialize");
     }
 }
 
 orcacli_operation_result orcacli_load_model(orcacli_handle h, const char* filename) {
     try {
         if (!h || !filename) {
-            return orcacli_operation_result{false, dup_cstr("invalid args"), nullptr};
+            return make_error_result("invalid args");
         }
         Engine* e = static_cast<Engine*>(h);
         auto res = e->core.loadModel(filename);
         return make_result(res);
     } catch (const std::exception& ex) {
         LOG_ERROR(std::string("orcacli_load_model: exception: ") + ex.what());
-        return orcacli_operation_result{false, dup_cstr(ex.what()), nullptr};
+        return make_error_result(ex.what());
     } catch (...) {
         LOG_ERROR("orcacli_load_model: unknown exception");
-        return orcacli_operation_result{false, dup_cstr("unknown error in load_model"), nullptr};
+        return make_error_result("unknown error in load_model");
     }
 }
 
@@ -150,7 +160,7 @@ orcacli_model_info orcacli_get_model_info(orcacli_handle h) {
 
 orcacli_operation_result orcacli_slice(orcacli_handle h, const orcacli_slice_params* params) {
     if (!h || !params) {
-        return orcacli_operation_result{false, dup_cstr("invalid args"), nullptr};
+        return make_error_result("invalid args");
     }
 
     // Always log basic slice parameters for diagnostics (independent of verbose flag)
@@ -218,24 +228,24 @@ orcacli_operation_result orcacli_slice(orcacli_handle h, const orcacli_slice_par
         return make_result(res);
     } catch (const std::exception& ex) {
         LOG_ERROR(std::string("orcacli_slice: exception: ") + ex.what());
-        return orcacli_operation_result{false, dup_cstr(ex.what()), nullptr};
+        return make_error_result(ex.what());
     } catch (...) {
         LOG_ERROR("orcacli_slice: unknown exception");
-        return orcacli_operation_result{false, dup_cstr("unknown error in slice"), nullptr};
+        return make_error_result("unknown error in slice");
     }
 }
 
 orcacli_operation_result orcacli_load_vendor(orcacli_handle h, const char* vendor_id) {
     try {
-        if (!h || !vendor_id) return orcacli_operation_result{false, dup_cstr("invalid args"), nullptr};
+        if (!h || !vendor_id) return make_error_result("invalid args");
         Engine* e = static_cast<Engine*>(h);
         return make_result(e->core.loadVendor(vendor_id));
     } catch (const std::exception& ex) {
         LOG_ERROR(std::string("orcacli_load_vendor: exception: ") + ex.what());
-        return orcacli_operation_result{false, dup_cstr(ex.what()), nullptr};
+        return make_error_result(ex.what());
     } catch (...) {
         LOG_ERROR("orcacli_load_vendor: unknown exception");
-        return orcacli_operation_result{false, dup_cstr("unknown error in load_vendor"), nullptr};
+        return make_error_result("unknown error in load_vendor");
     }
 }
 
