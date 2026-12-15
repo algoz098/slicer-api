@@ -740,7 +740,7 @@ public:
         for (const auto *obj : model->objects) {
             if (!obj) continue;
             for (const auto *inst : obj->instances) {
-                if (!inst) continue;
+                if (!inst || !inst->is_printable()) continue;
                 Slic3r::BoundingBoxf3 bb = obj->instance_bounding_box(*inst);
                 Slic3r::BoundingBoxf3 bb_local(bb.min + shift_xy, bb.max + shift_xy);
                 auto state = build_volume.volume_state_bbox(bb_local, true);
@@ -801,7 +801,7 @@ public:
             for (auto* obj : model->objects) {
                 if (!obj) continue;
                 for (auto* inst : obj->instances) {
-                    if (inst) all_instances.push_back(inst);
+                    if (inst && inst->is_printable()) all_instances.push_back(inst);
                 }
             }
             LOG_DEBUG(std::string("simpleReposition: collected instances=") + std::to_string(all_instances.size()));
