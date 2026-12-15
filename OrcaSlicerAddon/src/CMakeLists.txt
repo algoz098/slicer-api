@@ -834,7 +834,7 @@ if(ENABLE_LIBSLIC3R)
             target_link_libraries(orcacli_core "${ORCASLICER_DEPS_LIBDIR}/slvs.lib")
         endif()
 
-        find_package(OpenCV CONFIG QUIET core PATHS
+        find_package(OpenCV CONFIG QUIET PATHS
             "${ORCASLICER_DEPS_PREFIX}"
             "${ORCASLICER_DEPS_LIBDIR}/cmake/opencv4"
             "${ORCASLICER_DEPS_PREFIX}/x64/vc17/staticlib"
