@@ -169,13 +169,72 @@ addon-slim  → scratch: prebuilds only (carrier image)
 
 ### Building the slicer-api image
 
-```bash
-# Full build (requires published deps/core/addon-core images)
-docker build --target slicer-api -t slicer-api:latest .
+> **Correction 2026-12-15 (measured):** the `slicer-api` **image** is built from
+> `node-api/Dockerfile`, **not** from the root `Dockerfile` — but neither file has a
+> stage *named* `slicer-api`: the stages of `node-api/Dockerfile` are `addon`, `builder`
+> and `runtime` (the last one is the image that ships), and the root `Dockerfile` has
+> `deps`, `core`, `node_dist`, `addon-core`, `addoncore`, `base` and `addon-slim`. So
+> `--target slicer-api` fails in **both** files with `target stage "slicer-api" could
+> not be found`: build **without** `--target`, with `-f node-api/Dockerfile` and the
+> repo root as build context:
 
-# Or via Makefile
+```bash
+# slicer-api image, consuming the prebuilt addon base image
+docker buildx build --platform linux/amd64 \
+  -f node-api/Dockerfile \
+  --build-arg ADDON_BASE=ghcr.io/algoz098/orcaslicer-addon-base:<VERSION>-amd64 \
+  -t ghcr.io/algoz098/slicer-api:<VERSION>-amd64 --load .
+
+# Or via Makefile (deps + core + addon + all images)
 make build-all
 ```
+
+### Reproducing the production image on the dockerhost (measured 2026-12-15)
+
+The GitHub CI **skips every stage whose image already exists in the registry**
+(`check_image_exists.sh`), so bumping `VERSION_SUFFIX` alone does not rebuild: the CI
+would rebuild deps + core from scratch (hours). The fast path on the dockerhost reuses the
+base images that are already in the local docker cache:
+
+```bash
+git clone --depth 1 https://github.com/algoz098/slicer-api.git slicer-api-git
+cd slicer-api-git
+printf 'i2' > VERSION_SUFFIX          # new image version: 2.5.2i2
+
+# retag the local base images to the names the Makefile expects (same content, new tag)
+docker tag orca-deps:2.5.2i-amd64   ghcr.io/algoz098/orcaslicer-build-deps:2.5.2i2-amd64
+docker tag orca-core:2.5.2i-amd64   ghcr.io/algoz098/orcaslicer-core:2.5.2i2-amd64
+
+make addon-core-build addon-base-build addon-slim-build   # ~20-40 min on 8 vCPU
+docker buildx build --platform linux/amd64 -f node-api/Dockerfile \
+  --build-arg ADDON_BASE=ghcr.io/algoz098/orcaslicer-addon-base:2.5.2i2-amd64 \
+  -t ghcr.io/algoz098/slicer-api:2.5.2i2-amd64 --load .
+
+docker push ghcr.io/algoz098/slicer-api:2.5.2i2-amd64
+```
+
+Notes:
+- `make` derives `VERSION` from `VERSION_SUFFIX` + `OrcaSlicer/version.inc`, so the
+  `OrcaSlicer` submodule must be present for `make show-meta`; pass
+  `VERSION=... ARCH=amd64 PLATFORM=linux/amd64` explicitly when it is not.
+- The `addon-core` stage compiles `AddonCore.cpp` with `-O1`; `CI_MAX_JOBS=4` keeps memory
+  in check on a 57 GB / 8 vCPU host.
+- **Correction 2026-12-15 (measured):** pushing the images from the dockerhost does **not**
+  make the CI skip that stage. `scripts/ci/check_image_exists.sh` runs
+  `docker buildx imagetools inspect` and then greps the output for the platform
+  (`linux/amd64`). A single-arch image pushed with `docker push` is a plain manifest
+  (`application/vnd.docker.distribution.manifest.v2+json`) and its inspect output has no
+  platform line, so the check answers `exists=false` and the CI rebuilds the stage anyway.
+  Only a **manifest list** (`application/vnd.oci.image.index.v1+json`, with
+  `Platform: linux/amd64`) satisfies the check, and that is what the CI itself publishes.
+  Practical consequence: a brand-new tag always costs a full CI run (measured: deps 49 min,
+  core 22 min, then addon-core, addon-base, addon-slim and slicer-api); the **second** run
+  with the same tag skips every stage. The host build is still worth doing: it publishes the
+  images early, so the production container can move to the new tag before the CI ends.
+- Measured 2026-12-15: the `orcaslicer-build-deps` (9 GB) and `orcaslicer-core` (13 GB)
+  images in the `2.5.2i2-amd64` tag were published by the GitHub CI (run `49430837870`),
+  not by the host build; the host build published `addon-core`, `addon-base`,
+  `addon-slim` and `slicer-api`.
 
 ## Build via CI
 
